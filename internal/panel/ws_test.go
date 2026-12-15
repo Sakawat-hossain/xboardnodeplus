@@ -357,3 +357,34 @@ func TestSilentAuthenticatedPeerReconnects(t *testing.T) {
 		t.Fatal("silent authenticated peer did not trigger reconnect")
 	}
 }
+
+func TestWSClient_EmptySyncUsersPropagatesEvent(t *testing.T) {
+	emptyPayload := syncUsersPayload{Users: []User{}, Timestamp: 1237}
+	emptyData, _ := json.Marshal(emptyPayload)
+	server := fakeWSServer(t, []wsMessage{{Event: WSEventSyncUsers, Data: emptyData}})
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	gotCh := make(chan WSEvent, 1)
+	ws := NewWSClient("ws://"+host, "empty-token", 1, WSClientConfig{}, func(event WSEvent) {
+		if event.Type == WSEventSyncUsers {
+			select {
+			case gotCh <- event:
+			default:
+			}
+		}
+	}, nil, func() map[string]interface{} { return nil })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go ws.Run(ctx)
+
+	select {
+	case ev := <-gotCh:
+		if ev.Users == nil || len(ev.Users) != 0 {
+			t.Fatalf("expected non-nil empty users slice, got %#v", ev.Users)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("expected empty sync.users event to propagate instead of being dropped")
+	}
+}

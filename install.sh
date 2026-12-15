@@ -43,6 +43,7 @@ CLI_BINARY_SOURCE=""
 FORCE_RECONFIGURE=0
 PURGE=0
 YES=0
+SKIP_TUNE=0
 ARCH=""
 OS=""
 DOWNLOAD_URL=""
@@ -191,6 +192,7 @@ usage() {
     --gogc              Runtime GOGC value, e.g. 50
     --force-reconfigure Overwrite an existing install even if mode/target changed
     --purge             With uninstall, delete /etc/xboardnodeplus too
+    --skip-tune         Skip sysctl/qdisc/journald/firewall host tuning
     --yes, -y           Non-interactive confirmation for destructive operations
 
   EXAMPLES:
@@ -268,6 +270,10 @@ parse_args() {
                 ;;
             --purge)
                 PURGE=1
+                shift
+                ;;
+            --skip-tune)
+                SKIP_TUNE=1
                 shift
                 ;;
             --yes|-y)
@@ -728,6 +734,72 @@ show_recent_logs() {
     fi
 }
 
+tune_host() {
+    if [ "$SKIP_TUNE" -eq 1 ]; then
+        log_info "Skipping host tuning (--skip-tune)"
+        return 0
+    fi
+    log_step "Applying host network & systemd tuning"
+
+    local mem_kb tcp_max tcp_rmem_max
+    mem_kb=$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 1048576)
+    if [ "${mem_kb:-0}" -ge 4194304 ]; then
+        tcp_max=33554432
+        tcp_rmem_max=16777216
+    elif [ "${mem_kb:-0}" -ge 2097152 ]; then
+        tcp_max=16777216
+        tcp_rmem_max=8388608
+    else
+        tcp_max=8388608
+        tcp_rmem_max=4194304
+    fi
+
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    cat > /etc/sysctl.d/99-xboardnodeplus.conf <<EOF_SYSCTL
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = ${tcp_max}
+net.core.wmem_max = ${tcp_max}
+net.ipv4.tcp_rmem = 4096 87380 ${tcp_rmem_max}
+net.ipv4.tcp_wmem = 4096 65536 ${tcp_rmem_max}
+net.core.netdev_budget = 600
+net.core.netdev_budget_usecs = 8000
+EOF_SYSCTL
+    sysctl -p /etc/sysctl.d/99-xboardnodeplus.conf >/dev/null 2>&1 || true
+
+    local default_iface
+    default_iface=$(ip -o -4 route show to default 2>/dev/null | awk 'NR==1 {print $5}')
+    if [ -n "$default_iface" ] && command -v tc >/dev/null 2>&1; then
+        tc qdisc replace dev "$default_iface" root fq >/dev/null 2>&1 || true
+    fi
+
+    mkdir -p /etc/systemd/journald.conf.d
+    cat > /etc/systemd/journald.conf.d/99-xboardnodeplus.conf <<'EOF_JOURNAL'
+[Journal]
+SystemMaxUse=100M
+MaxFileSec=7day
+EOF_JOURNAL
+    systemctl restart systemd-journald >/dev/null 2>&1 || true
+
+    if [ "$HEALTH_ENABLED" -eq 1 ] && [ "${HEALTH_PORT:-0}" -gt 0 ] 2>/dev/null; then
+        if command -v iptables >/dev/null 2>&1; then
+            iptables -C INPUT -i lo -p tcp --dport "$HEALTH_PORT" -j ACCEPT >/dev/null 2>&1 || \
+                iptables -I INPUT 1 -i lo -p tcp --dport "$HEALTH_PORT" -j ACCEPT >/dev/null 2>&1 || true
+            iptables -C INPUT ! -i lo -p tcp --dport "$HEALTH_PORT" -j DROP >/dev/null 2>&1 || \
+                iptables -A INPUT ! -i lo -p tcp --dport "$HEALTH_PORT" -j DROP >/dev/null 2>&1 || true
+        fi
+    fi
+
+    local cpu_count
+    cpu_count=$(nproc 2>/dev/null || echo 2)
+    if [ "${cpu_count:-2}" -le 1 ]; then
+        local timer
+        for timer in apt-daily.timer apt-daily-upgrade.timer motd-news.timer man-db.timer dpkg-db-backup.timer; do
+            systemctl disable --now "$timer" >/dev/null 2>&1 || true
+        done
+    fi
+}
+
 start_service() {
     if systemctl is-enabled "$SERVICE_NAME" >/dev/null 2>&1; then
         systemctl restart "$SERVICE_NAME"
@@ -753,6 +825,7 @@ perform_install() {
     render_service
     backup_existing_state
     install_staged_files
+    tune_host
     start_service
 
     log_info "Installation succeeded"

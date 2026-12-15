@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,6 +64,7 @@ type Xray struct {
 	mu              sync.Mutex
 	instance        *xrayCore.Instance
 	limitDispatcher *LimitDispatcher
+	proxyBridge     *xrayProxyProtoBridge
 	users           []model.UserSpec
 	nodeConfig      *model.NodeSpec
 	tls             kernel.TLSCert
@@ -123,7 +126,34 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
 	x.ensureGeoData(nodeConfig)
 
-	data, err := marshalConfig(x.cfg, nodeConfig, users, tls)
+	trustedCIDRs, useBridge, err := shouldUseXrayProxyBridge(x.cfg, nodeConfig)
+	if err != nil {
+		return err
+	}
+
+	effectiveConfig := nodeConfig
+	var internalTargetAddr string
+	if useBridge {
+		internalPort, err := reserveLoopbackPort()
+		if err != nil {
+			return fmt.Errorf("reserve xray internal port: %w", err)
+		}
+		cfgCopy := *nodeConfig
+		cfgCopy.ListenIP = "127.0.0.1"
+		cfgCopy.ServerPort = internalPort
+		effectiveConfig = &cfgCopy
+		internalTargetAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(internalPort))
+	} else {
+		x.mu.Lock()
+		oldBridge := x.proxyBridge
+		x.proxyBridge = nil
+		x.mu.Unlock()
+		if oldBridge != nil {
+			oldBridge.Close()
+		}
+	}
+
+	data, err := marshalConfig(x.cfg, effectiveConfig, users, tls)
 	if err != nil {
 		return err
 	}
@@ -151,12 +181,29 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		return err
 	}
 
+	var newBridge *xrayProxyProtoBridge
+	if useBridge {
+		x.mu.Lock()
+		oldBridge := x.proxyBridge
+		x.proxyBridge = nil
+		x.mu.Unlock()
+		if oldBridge != nil {
+			oldBridge.Close()
+		}
+		newBridge, err = startXrayProxyProtoBridge(nodeConfig.ListenIP, nodeConfig.ServerPort, internalTargetAddr, trustedCIDRs)
+		if err != nil {
+			inst.Close()
+			return err
+		}
+	}
+
 	// ── Phase 4: Swap old → new (brief kernel lock) ─────────────────────
 	x.mu.Lock()
 	old := x.instance
 	oldLD := x.limitDispatcher
 	x.instance = inst
 	x.limitDispatcher = ld
+	x.proxyBridge = newBridge
 	x.users = users
 	x.nodeConfig = nodeConfig
 	x.tls = tls
@@ -210,10 +257,15 @@ func (x *Xray) Stop() {
 	x.mu.Lock()
 	inst := x.instance
 	ld := x.limitDispatcher
+	bridge := x.proxyBridge
 	x.instance = nil
 	x.limitDispatcher = nil
+	x.proxyBridge = nil
 	x.mu.Unlock()
 
+	if bridge != nil {
+		bridge.Close()
+	}
 	if ld != nil {
 		drainConns(ld, drainTimeout)
 	}

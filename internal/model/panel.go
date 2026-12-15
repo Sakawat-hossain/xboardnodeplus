@@ -261,7 +261,8 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 		Transport:           n.Transport,
 		TrafficPattern:      n.TrafficPattern,
 		Multiplex:           multiplex,
-		AcceptProxyProtocol: n.AcceptProxyProtocol,
+		AcceptProxyProtocol:       n.AcceptProxyProtocol,
+		ProxyProtocolTrustedCIDRs: cloneStringSlice(n.ProxyProtocolTrustedCIDRs),
 	}
 }
 

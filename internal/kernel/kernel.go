@@ -133,7 +133,10 @@ func UserDiff(oldUsers, newUsers []model.UserSpec) (toAdd, toRemove []model.User
 
 	for _, u := range newUsers {
 		old, exists := oldMap[u.ID]
-		if !exists || old.UUID != u.UUID {
+		if !exists {
+			toAdd = append(toAdd, u)
+		} else if old.UUID != u.UUID {
+			toRemove = append(toRemove, old)
 			toAdd = append(toAdd, u)
 		}
 	}

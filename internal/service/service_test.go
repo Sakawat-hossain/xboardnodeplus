@@ -404,3 +404,24 @@ func TestCheckCertRenewalReloadsKernelWhileWSConnected(t *testing.T) {
 	}
 	_ = strings.TrimSpace
 }
+
+func TestApplyUserDeltaUUIDChangeUsesUpdateWithoutStop(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "vless"}
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "old-uuid"}})
+
+	s.applyUserDelta(context.Background(), "add", []model.UserSpec{{ID: 1, UUID: "new-uuid"}})
+	if !k.IsRunning() {
+		t.Fatal("expected single-user UUID delta not to stop running kernel")
+	}
+	if k.removeCalls != 0 {
+		t.Fatalf("expected zero remove calls on UUID swap, remove=%d", k.removeCalls)
+	}
+	if k.updateCalls != 1 {
+		t.Fatalf("expected updateCalls=1, got %d", k.updateCalls)
+	}
+	if len(s.lastUsers) != 1 || s.lastUsers[0].UUID != "new-uuid" {
+		t.Fatalf("expected lastUsers updated to new-uuid, got %+v", s.lastUsers)
+	}
+}

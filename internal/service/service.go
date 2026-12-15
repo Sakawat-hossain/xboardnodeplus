@@ -865,16 +865,32 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
+		uuidChanged := false
 		for _, delta := range deltaUsers {
 			for _, old := range s.lastUsers {
 				if old.ID == delta.ID && old.UUID != delta.UUID {
-					s.kernel.RemoveUsers([]model.UserSpec{old})
+					uuidChanged = true
 					break
 				}
+			}
+			if uuidChanged {
+				break
 			}
 		}
 
 		prevUsers, prevHash := s.prepareUserState(merged)
+		if uuidChanged {
+			// UpdateUsers swaps old->new UUIDs without dropping user count to 0 (which would stop Xray)
+			// and immediately closes active sessions on the old UUID.
+			if _, _, err := s.kernel.UpdateUsers(merged); err != nil {
+				nlog.Core().Warn(fmt.Sprintf("UpdateUsers for UUID reset failed: %v, restarting kernel", err))
+				if !s.startKernel(s.lastConfig, merged) {
+					s.restoreUserState(prevUsers, prevHash)
+				}
+			}
+			return
+		}
+
 		added, err := s.kernel.AddUsers(deltaUsers)
 		if err != nil {
 			nlog.Core().Warn(fmt.Sprintf("AddUsers failed: %v, falling back to UpdateUsers", err))

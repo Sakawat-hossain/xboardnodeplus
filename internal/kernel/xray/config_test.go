@@ -630,7 +630,11 @@ func TestSockoptReusePortWithAcceptProxyProtocol(t *testing.T) {
 			if sockopt["reusePort"] != true {
 				t.Errorf("expected sockopt.reusePort=true, got %v", sockopt["reusePort"])
 			}
-			if sockopt["acceptProxyProtocol"] != true {
+			if tc.protocol == "hysteria" {
+				if sockopt["acceptProxyProtocol"] != nil {
+					t.Errorf("expected hysteria sockopt.acceptProxyProtocol=nil, got %v", sockopt["acceptProxyProtocol"])
+				}
+			} else if sockopt["acceptProxyProtocol"] != true {
 				t.Errorf("expected sockopt.acceptProxyProtocol=true, got %v", sockopt["acceptProxyProtocol"])
 			}
 		})

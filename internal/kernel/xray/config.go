@@ -93,7 +93,17 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 		"tag":      oc.Tag,
 	}
 	if len(oc.Settings) > 0 {
-		m["settings"] = oc.Settings
+		settings := make(M, len(oc.Settings))
+		for k, v := range oc.Settings {
+			if k == "streamSettings" || k == "stream_settings" {
+				m["streamSettings"] = v
+				continue
+			}
+			settings[k] = v
+		}
+		if len(settings) > 0 {
+			m["settings"] = settings
+		}
 	}
 	if oc.ProxyTag != "" {
 		m["proxySettings"] = M{"tag": oc.ProxyTag}
@@ -455,7 +465,8 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 		nlog.Core().Warn("hysteria requires TLS certificate files; configure cert_mode (self, file, http, dns, or content)")
 	}
 
-	applySockopt(base, ss, nc)
+	// Hysteria runs over QUIC/UDP; never attach TCP acceptProxyProtocol to its sockopt.
+	applySockopt(base, ss, nil)
 
 	base["streamSettings"] = ss
 	return base

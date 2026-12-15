@@ -947,3 +947,18 @@ func TestBuildInbound_ProxyProtoBridgeListen(t *testing.T) {
 		})
 	}
 }
+
+func TestOutboundConfigToSingboxUsesDetourKey(t *testing.T) {
+	out := outboundConfigToSingbox(model.OutboundConfig{
+		Tag:      "relay-out",
+		Protocol: "vless",
+		ProxyTag: "front-detour",
+		Settings: map[string]any{"server": "203.0.113.5", "server_port": 443},
+	})
+	if out["detour"] != "front-detour" {
+		t.Fatalf("expected detour=front-detour, got %#v", out["detour"])
+	}
+	if _, hasLegacy := out["proxy_tag"]; hasLegacy {
+		t.Fatal("sing-box outbound must not emit invalid proxy_tag key")
+	}
+}
