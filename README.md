@@ -111,4 +111,10 @@ Upstream `xboard-node` provenance and third-party MPL-2.0 / dependency licenses 
 
 ## 📈 Star History
 
-[![Stargazers over time](https://starchart.cc/Sakawat-hossain/xboardnodeplus.svg)](https://starchart.cc/Sakawat-hossain/xboardnodeplus)
+<a href="https://www.star-history.com/#Sakawat-hossain/xboardnodeplus&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=Sakawat-hossain/xboardnodeplus&type=date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=Sakawat-hossain/xboardnodeplus&type=date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/image?repos=Sakawat-hossain/xboardnodeplus&type=date" />
+ </picture>
+</a>
