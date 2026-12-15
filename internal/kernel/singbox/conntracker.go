@@ -128,7 +128,8 @@ type ConnTracker struct {
 	ownsSessions bool
 	usersMu      sync.RWMutex
 	users        map[int]*userStats   // userID → stats
-	uuidMap      map[string]int       // UUID → userID (for lookup in RoutedConnection)
+	uuidMap      map[string]int       // credential/user key (UUID or naive numeric ID) → userID
+	uidToUUID    map[int]string       // userID → canonical UUID (for limit callbacks)
 	connMap      map[string]io.Closer // TCP and UDP closers (only for force-close support)
 
 	idCounter atomic.Int64
@@ -148,10 +149,11 @@ type ConnTracker struct {
 // NewConnTracker creates a tracker.
 func NewConnTracker(_ int) *ConnTracker {
 	return &ConnTracker{
-		users:    make(map[int]*userStats),
-		uuidMap:  make(map[string]int),
-		connMap:  make(map[string]io.Closer),
-		sessions: admission.New(nil), ownsSessions: true,
+		users:     make(map[int]*userStats),
+		uuidMap:   make(map[string]int),
+		uidToUUID: make(map[int]string),
+		connMap:   make(map[string]io.Closer),
+		sessions:  admission.New(nil), ownsSessions: true,
 		globalDevices: make(map[int]map[string]bool),
 	}
 }
@@ -171,24 +173,43 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 // their stats until their connections drain.
 func (t *ConnTracker) UseSessionManager(m *admission.Manager) { t.sessions = m; t.ownsSessions = false }
 func (t *ConnTracker) SetUserMap(m map[string]int) {
-	if t.ownsSessions {
-		specs := make([]admission.User, 0, len(m))
-		for uuid, uid := range m {
-			limit := 0
-			if f := t.deviceLimitFunc.Load(); f != nil {
-				limit, _ = (*f)(uuid)
-			}
-			specs = append(specs, admission.User{ID: uid, UUID: uuid, DeviceLimit: limit})
-		}
-		t.sessions.SetUsers(specs)
-	}
 	t.usersMu.Lock()
+	uidToUUID := t.uidToUUID
 	t.uuidMap = m
 	for _, uid := range m {
 		if _, ok := t.users[uid]; !ok {
 			t.users[uid] = &userStats{ips: make(map[string]int)}
 		}
 	}
+	t.usersMu.Unlock()
+
+	if t.ownsSessions {
+		seen := make(map[int]string, len(m))
+		for key, uid := range m {
+			if canonical := uidToUUID[uid]; canonical != "" {
+				seen[uid] = canonical
+			} else if _, exists := seen[uid]; !exists {
+				seen[uid] = key
+			}
+		}
+		specs := make([]admission.User, 0, len(seen))
+		for uid, limitKey := range seen {
+			limit := 0
+			if f := t.deviceLimitFunc.Load(); f != nil {
+				limit, _ = (*f)(limitKey)
+			}
+			specs = append(specs, admission.User{ID: uid, UUID: limitKey, DeviceLimit: limit})
+		}
+		t.sessions.SetUsers(specs)
+	}
+}
+
+// SetUIDToUUID updates the canonical userID → UUID lookup used to resolve
+// speed/device limit callbacks for protocols whose inbound metadata.User
+// uses a numeric user ID (e.g., Naive).
+func (t *ConnTracker) SetUIDToUUID(m map[int]string) {
+	t.usersMu.Lock()
+	t.uidToUUID = m
 	t.usersMu.Unlock()
 }
 
@@ -234,12 +255,16 @@ func (t *ConnTracker) RoutedConnection(
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
 	us := t.users[uid]
+	limitKey := uuid
+	if canonical := t.uidToUUID[uid]; canonical != "" {
+		limitKey = canonical
+	}
 	t.usersMu.RUnlock()
 
 	if t.ownsSessions {
 		limit := 0
 		if f := t.deviceLimitFunc.Load(); f != nil {
-			limit, _ = (*f)(uuid)
+			limit, _ = (*f)(limitKey)
 		}
 		t.sessions.SetLimit(uid, limit)
 	}
@@ -256,7 +281,7 @@ func (t *ConnTracker) RoutedConnection(
 
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
+		lim = (*slf)(limitKey)
 	}
 
 	wrapped := &trackedConn{
@@ -293,12 +318,16 @@ func (t *ConnTracker) RoutedPacketConnection(
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
 	us := t.users[uid]
+	limitKey := uuid
+	if canonical := t.uidToUUID[uid]; canonical != "" {
+		limitKey = canonical
+	}
 	t.usersMu.RUnlock()
 
 	if t.ownsSessions {
 		limit := 0
 		if f := t.deviceLimitFunc.Load(); f != nil {
-			limit, _ = (*f)(uuid)
+			limit, _ = (*f)(limitKey)
 		}
 		t.sessions.SetLimit(uid, limit)
 	}
@@ -315,7 +344,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
+		lim = (*slf)(limitKey)
 	}
 
 	wrapped := &trackedPacketConn{

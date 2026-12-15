@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -137,6 +138,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	// Install admission before listeners start; an early connection may be denied but never bypasses tracking.
 	nextTracker := NewConnTracker(0)
 	nextTracker.UseSessionManager(s.sessions)
+	nextTracker.SetUIDToUUID(buildUIDToUUID(users))
 	nextTracker.SetUserMap(buildUserMap(users))
 	if s.speedLimitFunc != nil {
 		nextTracker.SetSpeedLimitFunc(s.speedLimitFunc)
@@ -182,7 +184,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 			oldBridge = nil
 			s.proxyBridge = nil
 		}
-		nextBridge, err = startProxyProtoBridge(ctx, nodeConfig, inbOpt, inbound)
+		nextBridge, err = startProxyProtoBridge(ctx, nodeConfig, inbOpt, inbound, s.cfg.ProxyProtocolTrustedCIDRs)
 		if err != nil {
 			instance.Close()
 			cancel()
@@ -378,7 +380,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		if !ok {
 			return fmt.Errorf("recreated inbound %s unavailable for proxyproto bridge", inbOpt.Tag)
 		}
-		bridge, err := startProxyProtoBridge(s.ctx, nodeConfig, inbOpt, inbound)
+		bridge, err := startProxyProtoBridge(s.ctx, nodeConfig, inbOpt, inbound, s.cfg.ProxyProtocolTrustedCIDRs)
 		if err != nil {
 			return err
 		}
@@ -389,6 +391,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	// Only update the user map — do NOT re-register or traffic is double-counted.
 	if s.connTracker != nil {
 		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUIDToUUID(buildUIDToUUID(users))
 	}
 	kernel.UpdateSessions(s.sessions, users)
 
@@ -600,6 +603,7 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 		// Only limits may have changed — update tracker map.
 		if s.connTracker != nil {
 			s.connTracker.SetUserMap(buildUserMap(users))
+			s.connTracker.SetUIDToUUID(buildUIDToUUID(users))
 		}
 		s.users = users
 		return 0, 0, nil
@@ -700,6 +704,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 
 	if s.connTracker != nil {
 		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUIDToUUID(buildUIDToUUID(users))
 	}
 
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
@@ -738,13 +743,28 @@ func (s *SingBox) CloseUserConnections(_ context.Context, uuid string) error {
 	return nil
 }
 
-// buildUserMap creates a UUID→userID mapping used by ConnTracker to attribute
-// connections to the correct user. All sing-box protocols use the user's UUID
-// as the inbound name/username, so this covers every protocol.
+// buildUserMap creates a user identity mapping used by ConnTracker to attribute
+// connections to the correct user. Most sing-box protocols use the user's UUID
+// as the inbound name/username, while Naive uses the decimal user ID string.
 func buildUserMap(users []model.UserSpec) map[string]int {
-	m := make(map[string]int, len(users))
+	m := make(map[string]int, len(users)*2)
 	for _, u := range users {
-		m[u.UUID] = u.ID
+		if u.UUID != "" {
+			m[u.UUID] = u.ID
+		}
+		if u.ID > 0 {
+			m[strconv.Itoa(u.ID)] = u.ID
+		}
+	}
+	return m
+}
+
+func buildUIDToUUID(users []model.UserSpec) map[int]string {
+	m := make(map[int]string, len(users))
+	for _, u := range users {
+		if u.ID > 0 && u.UUID != "" {
+			m[u.ID] = u.UUID
+		}
 	}
 	return m
 }

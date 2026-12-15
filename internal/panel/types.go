@@ -142,7 +142,8 @@ type NodeConfig struct {
 	Multiplex *MultiplexConfig `json:"multiplex,omitempty"`
 
 	// Proxy Protocol (supports both top-level and networkSettings for compatibility)
-	AcceptProxyProtocol bool `json:"accept_proxy_protocol,omitempty"`
+	AcceptProxyProtocol       bool     `json:"accept_proxy_protocol,omitempty"`
+	ProxyProtocolTrustedCIDRs []string `json:"proxy_protocol_trusted_cidrs,omitempty"`
 }
 
 // GetProxyProtocol returns true if AcceptProxyProtocol is set either at node level

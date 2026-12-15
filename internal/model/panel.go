@@ -120,8 +120,9 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		PaddingScheme:       string(nc.PaddingScheme),
 		Transport:           nc.Transport,
 		TrafficPattern:      nc.TrafficPattern,
-		Multiplex:           multiplex,
-		AcceptProxyProtocol: nc.AcceptProxyProtocol,
+		Multiplex:                 multiplex,
+		AcceptProxyProtocol:       nc.AcceptProxyProtocol,
+		ProxyProtocolTrustedCIDRs: cloneStringSlice(nc.ProxyProtocolTrustedCIDRs),
 	}
 }
 

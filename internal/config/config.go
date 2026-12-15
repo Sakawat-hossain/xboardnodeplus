@@ -144,6 +144,10 @@ type KernelConfig struct {
 	// customization of dns, outbounds, endpoints, route, experimental, etc.
 	// Compatible with V2bX OriginalPath format.
 	CustomConfig string `yaml:"custom_config"`
+
+	// ProxyProtocolTrustedCIDRs restricts which upstream proxy/relay IPs/CIDRs
+	// are allowed to connect when AcceptProxyProtocol is enabled (empty = any peer).
+	ProxyProtocolTrustedCIDRs []string `yaml:"proxy_protocol_trusted_cidrs,omitempty"`
 }
 
 type CertConfig struct {
@@ -514,6 +518,9 @@ func (c *Config) inheritFrom(parent *Config) {
 	}
 	if len(c.Kernel.CustomRoute) == 0 {
 		c.Kernel.CustomRoute = parent.Kernel.CustomRoute
+	}
+	if len(c.Kernel.ProxyProtocolTrustedCIDRs) == 0 {
+		c.Kernel.ProxyProtocolTrustedCIDRs = parent.Kernel.ProxyProtocolTrustedCIDRs
 	}
 	// Cert (NOT cert_dir — derived from config_dir later)
 	if c.Cert.CertMode == "" {

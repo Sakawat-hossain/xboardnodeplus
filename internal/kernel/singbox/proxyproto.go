@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,10 +46,87 @@ type proxyProtoBridge struct {
 	wg     sync.WaitGroup
 }
 
-func startProxyProtoBridge(parentCtx context.Context, nc *model.NodeSpec, inb option.Inbound, inbound adapter.Inbound) (*proxyProtoBridge, error) {
+func parseTrustedProxyCIDRs(lists ...[]string) ([]netip.Prefix, error) {
+	seen := make(map[netip.Prefix]struct{})
+	var prefixes []netip.Prefix
+	for _, list := range lists {
+		for _, raw := range list {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				continue
+			}
+			var p netip.Prefix
+			if strings.Contains(s, "/") {
+				parsed, err := netip.ParsePrefix(s)
+				if err != nil {
+					return nil, fmt.Errorf("invalid proxy_protocol_trusted_cidrs entry %q: %w", s, err)
+				}
+				p = netip.PrefixFrom(parsed.Addr().Unmap(), parsed.Bits()).Masked()
+				if parsed.Addr().Is4In6() {
+					// Normalize ::ffff:10.0.0.0/104 bits if someone passed IPv4-mapped CIDR.
+					p = netip.PrefixFrom(parsed.Addr().Unmap(), parsed.Bits()-96).Masked()
+				}
+			} else {
+				addr, err := netip.ParseAddr(s)
+				if err != nil {
+					return nil, fmt.Errorf("invalid proxy_protocol_trusted_cidrs IP %q: %w", s, err)
+				}
+				addr = addr.Unmap()
+				p = netip.PrefixFrom(addr, addr.BitLen())
+			}
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				prefixes = append(prefixes, p)
+			}
+		}
+	}
+	return prefixes, nil
+}
+
+func isTrustedProxyPeer(addr net.Addr, trusted []netip.Prefix) bool {
+	if len(trusted) == 0 {
+		return true
+	}
+	if addr == nil {
+		return false
+	}
+	var ip netip.Addr
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		ip = a.AddrPort().Addr().Unmap()
+	default:
+		ap, err := netip.ParseAddrPort(addr.String())
+		if err != nil {
+			parsed, err := netip.ParseAddr(addr.String())
+			if err != nil {
+				return false
+			}
+			ip = parsed.Unmap()
+		} else {
+			ip = ap.Addr().Unmap()
+		}
+	}
+	for _, p := range trusted {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func startProxyProtoBridge(parentCtx context.Context, nc *model.NodeSpec, inb option.Inbound, inbound adapter.Inbound, extraTrustedCIDRs []string) (*proxyProtoBridge, error) {
 	target, ok := inbound.(adapter.TCPInjectableInbound)
 	if !ok {
 		return nil, fmt.Errorf("inbound %s (%s) does not support TCP injection for PROXY protocol", inb.Tag, inb.Type)
+	}
+
+	var nodeTrusted []string
+	if nc != nil {
+		nodeTrusted = nc.ProxyProtocolTrustedCIDRs
+	}
+	trusted, err := parseTrustedProxyCIDRs(extraTrustedCIDRs, nodeTrusted)
+	if err != nil {
+		return nil, err
 	}
 
 	rawLn, err := net.Listen("tcp", net.JoinHostPort("", strconv.Itoa(nc.ServerPort)))
@@ -57,7 +136,11 @@ func startProxyProtoBridge(parentCtx context.Context, nc *model.NodeSpec, inb op
 
 	ppLn := &proxyproto.Listener{
 		Listener: rawLn,
-		ConnPolicy: func(_ proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
+		ConnPolicy: func(opts proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
+			if !isTrustedProxyPeer(opts.Upstream, trusted) {
+				nlog.Core().Warn("rejecting PROXY protocol connection from untrusted source", "upstream", opts.Upstream)
+				return proxyproto.REJECT, proxyproto.ErrInvalidUpstream
+			}
 			return proxyproto.REQUIRE, nil
 		},
 		ReadHeaderTimeout: proxyHeaderReadTimeout,

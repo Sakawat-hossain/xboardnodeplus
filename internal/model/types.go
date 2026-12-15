@@ -43,8 +43,9 @@ type NodeSpec struct {
 	Transport         string
 	TrafficPattern    string
 
-	Multiplex           *MultiplexConfig
-	AcceptProxyProtocol bool
+	Multiplex                 *MultiplexConfig
+	AcceptProxyProtocol       bool
+	ProxyProtocolTrustedCIDRs []string
 }
 
 type OutboundConfig struct {

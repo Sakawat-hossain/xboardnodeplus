@@ -10,6 +10,8 @@
 # ── Multiple instances ──
 # kernel:
 #   type: "singbox"
+#   proxy_protocol_trusted_cidrs:
+#     - "198.51.100.10/32"  # optional: allow PROXY v2 only from trusted relays
 # log:
 #   level: "info"
 # instances:

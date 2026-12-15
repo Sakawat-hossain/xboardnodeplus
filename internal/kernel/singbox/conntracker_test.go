@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
+
+	"xboardplus.local/node/internal/model"
 )
 
 func TestTrackedConnWriteLargerThanBurstNoShortWrite(t *testing.T) {
@@ -104,5 +106,55 @@ func TestZeroBurstDoesNotHangOrSpin(t *testing.T) {
 	out, err := io.ReadAll(r)
 	if err != nil || string(out) != "world" {
 		t.Fatalf("zero-burst ReadAll() = (%q, %v), want (\"world\", nil)", string(out), err)
+	}
+}
+
+func TestConnTracker_NaiveNumericUsernameMapsToUIDAndUUIDLimits(t *testing.T) {
+	const naiveUUID = "naive-uuid-7"
+	users := []model.UserSpec{
+		{ID: 7, UUID: naiveUUID, DeviceLimit: 1},
+	}
+
+	tr := NewConnTracker(0)
+	var seenDeviceKeys []string
+	var seenSpeedKeys []string
+	tr.SetDeviceLimitFunc(func(key string) (int, bool) {
+		seenDeviceKeys = append(seenDeviceKeys, key)
+		if key == naiveUUID {
+			return 1, true
+		}
+		return 0, false
+	})
+	tr.SetSpeedLimitFunc(func(key string) *rate.Limiter {
+		seenSpeedKeys = append(seenSpeedKeys, key)
+		return nil
+	})
+	tr.SetUIDToUUID(buildUIDToUUID(users))
+	tr.SetUserMap(buildUserMap(users))
+
+	c1Base := &testConn{}
+	c1 := tr.RoutedConnection(context.Background(), c1Base, testInboundContext("7", "198.51.100.10"), nil, nil)
+	if c1 == c1Base && c1Base.closed {
+		t.Fatal("expected first connection from Naive numeric username '7' to be admitted")
+	}
+	defer c1.Close()
+
+	// Verify alive IP is tracked under user ID 7 and canonical UUID key was passed to callbacks.
+	_, alive, count := tr.GetUserTraffic()
+	if count != 1 || !alive[7]["198.51.100.10"] {
+		t.Fatalf("expected user 7 alive IP 198.51.100.10, got count=%d alive=%v", count, alive)
+	}
+	if len(seenDeviceKeys) == 0 || seenDeviceKeys[len(seenDeviceKeys)-1] != naiveUUID {
+		t.Fatalf("expected deviceLimitFunc key %q, got %v", naiveUUID, seenDeviceKeys)
+	}
+	if len(seenSpeedKeys) == 0 || seenSpeedKeys[len(seenSpeedKeys)-1] != naiveUUID {
+		t.Fatalf("expected speedLimitFunc key %q, got %v", naiveUUID, seenSpeedKeys)
+	}
+
+	// Second distinct IP under Naive username "7" must hit DeviceLimit=1.
+	c2Base := &testConn{}
+	tr.RoutedConnection(context.Background(), c2Base, testInboundContext("7", "198.51.100.11"), nil, nil)
+	if !c2Base.closed {
+		t.Fatal("expected second device IP under Naive numeric username '7' to be closed by DeviceLimit=1")
 	}
 }

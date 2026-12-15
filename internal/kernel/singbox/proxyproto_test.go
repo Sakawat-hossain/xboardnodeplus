@@ -186,3 +186,89 @@ func TestSingBoxProxyProtoBridge_VLESSAndDeviceLimit(t *testing.T) {
 	}
 	_ = ln.Close()
 }
+
+func TestParseTrustedProxyCIDRs(t *testing.T) {
+	prefixes, err := parseTrustedProxyCIDRs(
+		[]string{" 198.51.100.10 ", "10.0.0.0/8", ""},
+		[]string{"198.51.100.10/32", "2001:db8::/32"},
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(prefixes) != 3 {
+		t.Fatalf("expected 3 deduplicated prefixes, got %d (%v)", len(prefixes), prefixes)
+	}
+	if _, err := parseTrustedProxyCIDRs([]string{"not-an-ip"}); err == nil {
+		t.Fatal("expected error for invalid IP/CIDR")
+	}
+}
+
+func TestSingBoxProxyProtoBridge_TrustedCIDRs(t *testing.T) {
+	_, echoAddr := startEchoTCPServer(t)
+	port := reserveFreeTCPPort(t)
+
+	uuidStr := "aaaaaaaa-1111-2222-3333-444444444444"
+	uuidBytes := [16]byte{0xaa, 0xaa, 0xaa, 0xaa, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44}
+	users := []model.UserSpec{{ID: 7, UUID: uuidStr}}
+
+	sb := New(config.KernelConfig{Type: "singbox", LogLevel: "warn"})
+	nc := &model.NodeSpec{
+		Protocol:                  "vless",
+		ServerPort:                port,
+		Network:                   "tcp",
+		AcceptProxyProtocol:       true,
+		ProxyProtocolTrustedCIDRs: []string{"198.51.100.0/24"},
+		CustomRoutes: []map[string]any{
+			{"outbound": "direct", "ip_cidr": []string{"127.0.0.1/32"}},
+		},
+	}
+	if err := sb.Start(nc, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("SingBox.Start failed: %v", err)
+	}
+	t.Cleanup(func() { sb.Stop() })
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	vlessReq := buildVLESSRequestHeader(uuidBytes, net.ParseIP("127.0.0.1"), echoAddr.Port)
+	hdr := proxyproto.HeaderProxyFromAddrs(2, &net.TCPAddr{IP: net.ParseIP("203.0.113.55"), Port: 41005}, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
+
+	// 1. Connection from untrusted 127.0.0.1 must be rejected even with a valid PROXY v2 header.
+	c1, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err == nil {
+		_ = c1.SetDeadline(time.Now().Add(time.Second))
+		_, _ = hdr.WriteTo(c1)
+		_, _ = c1.Write(append(vlessReq, []byte("blocked")...))
+		buf := make([]byte, 32)
+		n, rErr := c1.Read(buf)
+		_ = c1.Close()
+		if rErr == nil && n > 0 {
+			t.Fatalf("expected untrusted peer 127.0.0.1 to be rejected, got %d bytes", n)
+		}
+	}
+
+	// 2. Reload adding 127.0.0.1 to trusted CIDRs -> connection succeeds and echoes cleanly.
+	ncAllowed := *nc
+	ncAllowed.ProxyProtocolTrustedCIDRs = []string{"127.0.0.1"}
+	if err := sb.Reload(&ncAllowed, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("SingBox.Reload failed: %v", err)
+	}
+
+	c2, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial after trusted reload: %v", err)
+	}
+	defer c2.Close()
+	_ = c2.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := hdr.WriteTo(c2); err != nil {
+		t.Fatalf("write header c2: %v", err)
+	}
+	if _, err := c2.Write(append(vlessReq, []byte("trusted-ok")...)); err != nil {
+		t.Fatalf("write payload c2: %v", err)
+	}
+	got := make([]byte, 2+len("trusted-ok"))
+	if _, err := io.ReadFull(c2, got); err != nil {
+		t.Fatalf("read echoed response: %v", err)
+	}
+	if string(got[2:]) != "trusted-ok" {
+		t.Fatalf("unexpected echo payload: %q", string(got[2:]))
+	}
+}
