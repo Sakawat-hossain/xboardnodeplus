@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +32,7 @@ const (
 	serviceName            = "xboardnodeplus.service"
 	serviceFilePath        = "/etc/systemd/system/xboardnodeplus.service"
 	defaultInstallRoot     = "/etc/xboardnodeplus"
-	downloadBase           = "https://xboardplus.local/node/releases"
+	downloadBase           = "https://github.com/Sakawat-hossain/xboardnodeplus/releases"
 )
 
 var (
@@ -406,18 +408,34 @@ func runUpgrade(args []string) error {
 	newBinary := filepath.Join(binaryDir, ".xboardnodeplus.new")
 	newCLI := filepath.Join(cliDir, ".xbctl.new")
 
-	binaryURL := resolveDownloadURL(fmt.Sprintf("xboardnodeplus-linux-%s", arch), version)
-	cliURL := resolveDownloadURL(fmt.Sprintf("xbctl-linux-%s", arch), version)
+	binaryArtifact := fmt.Sprintf("xboardnodeplus-linux-%s", arch)
+	cliArtifact := fmt.Sprintf("xbctl-linux-%s", arch)
+	binaryURL := resolveDownloadURL(binaryArtifact, version)
+	cliURL := resolveDownloadURL(cliArtifact, version)
+	checksumsURL := resolveDownloadURL("SHA256SUMS", version)
+
+	fmt.Printf("Downloading %s...\n", checksumsURL)
+	checksumsData, err := downloadBytes(checksumsURL)
+	if err != nil {
+		return fmt.Errorf("download SHA256SUMS: %w", err)
+	}
 
 	fmt.Printf("Downloading %s...\n", binaryURL)
 	if err := downloadFile(binaryURL, newBinary); err != nil {
 		return fmt.Errorf("download binary: %w", err)
+	}
+	if err := verifyFileSHA256(newBinary, checksumsData, binaryArtifact); err != nil {
+		os.Remove(newBinary)
+		return fmt.Errorf("verify binary checksum: %w", err)
 	}
 
 	fmt.Printf("Downloading %s...\n", cliURL)
 	if err := downloadFile(cliURL, newCLI); err != nil {
 		os.Remove(newBinary)
 		return fmt.Errorf("download xbctl: %w", err)
+	}
+	if err := verifyFileSHA256(newCLI, checksumsData, cliArtifact); err != nil {
+		return cleanupFiles(newBinary, newCLI, fmt.Errorf("verify xbctl checksum: %w", err))
 	}
 
 	if err := os.Chmod(newBinary, 0o755); err != nil {
@@ -597,6 +615,53 @@ func resolveDownloadURL(artifact, version string) string {
 		return downloadBase + "/latest/download/" + artifact
 	}
 	return downloadBase + "/download/" + version + "/" + artifact
+}
+
+func downloadBytes(url string) ([]byte, error) {
+	client := &http.Client{Timeout: 60 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+}
+
+func verifyFileSHA256(filePath string, checksumsData []byte, artifactName string) error {
+	expected := ""
+	for _, line := range strings.Split(strings.ReplaceAll(string(checksumsData), "\r\n", "\n"), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[len(fields)-1], "*")
+		if name == artifactName || filepath.Base(name) == artifactName {
+			expected = strings.ToLower(fields[0])
+			break
+		}
+	}
+	if len(expected) != 64 {
+		return fmt.Errorf("checksum entry for %s not found in SHA256SUMS", artifactName)
+	}
+
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	if actual != expected {
+		return fmt.Errorf("sha256 mismatch for %s: expected %s, got %s", artifactName, expected, actual)
+	}
+	return nil
 }
 
 func downloadFile(url, dest string) error {
@@ -1157,7 +1222,7 @@ func latestInstanceID(instances []*config.Config) string {
 func regenerateServiceFile() error {
 	unit := fmt.Sprintf(`[Unit]
 Description=XboardNodePlus Backend
-Documentation=https://xboardplus.local/node
+Documentation=https://github.com/Sakawat-hossain/xboardnodeplus
 After=network-online.target
 Wants=network-online.target
 

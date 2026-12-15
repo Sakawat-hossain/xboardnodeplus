@@ -37,7 +37,21 @@
 
 ## 🚀 Quick Start
 
-### Build
+### One-Line Install (Linux systemd)
+
+Machine mode (recommended for multi-protocol hosts managed from `XboardPlus`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sakawat-hossain/xboardnodeplus/main/install.sh | sudo bash -s -- --mode machine --panel 'https://panel.example.com' --token 'MACHINE_TOKEN' --machine-id 1
+```
+
+Single-node mode:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Sakawat-hossain/xboardnodeplus/main/install.sh | sudo bash -s -- --panel 'https://panel.example.com' --token 'SERVER_TOKEN' --node-id 1
+```
+
+### Manual Build
 
 ```bash
 git clone https://github.com/Sakawat-hossain/xboardnodeplus.git && \
