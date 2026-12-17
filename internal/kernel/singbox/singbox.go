@@ -47,6 +47,7 @@ type SingBox struct {
 	users      []model.UserSpec
 	nodeConfig *model.NodeSpec
 	tls        kernel.TLSCert
+	routeJSON  []byte
 
 	// connTracker is our lightweight in-process byte/IP tracker.
 	// Created fresh on every Start (full restart).
@@ -103,6 +104,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	defer s.mu.Unlock()
 
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
+	routeBytes, _ := json.Marshal(cfgMap["route"])
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
@@ -199,6 +201,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.users = users
 	s.nodeConfig = nodeConfig
 	s.tls = tls
+	s.routeJSON = routeBytes
 	s.proxyBridge = nextBridge
 
 	kernel.UpdateSessions(s.sessions, users)
@@ -261,6 +264,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	}
 
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
+	routeBytes, _ := json.Marshal(cfgMap["route"])
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
@@ -281,11 +285,14 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		return fmt.Errorf("router not available")
 	}
 
-	// Update routing rules
-	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		nlog.Core().Debug("routing reload failed", "error", err)
-	} else {
-		nlog.Core().Debug("sing-box routing reloaded")
+	// Update routing rules only when route config actually changed (sing-box Router.rules is not safe to swap unnecessarily while active).
+	if !bytes.Equal(s.routeJSON, routeBytes) {
+		if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
+			nlog.Core().Debug("routing reload failed", "error", err)
+		} else {
+			s.routeJSON = routeBytes
+			nlog.Core().Debug("sing-box routing reloaded")
+		}
 	}
 
 	nopFactory := singLog.NewNOPFactory()
