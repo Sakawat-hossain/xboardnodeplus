@@ -1,10 +1,16 @@
 package xray
 
 import (
+	"context"
+	stdnet "net"
 	"testing"
 
 	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
+	"xboardplus.local/node/internal/admission"
 	"xboardplus.local/node/internal/model"
 )
 
@@ -213,5 +219,42 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	}
 	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
 		t.Fatal("device slot should be released after writer close")
+	}
+}
+
+func TestLimitDispatcher_IdentifyAndCheck_UnmapsIPv4AndGuardsDomainSource(t *testing.T) {
+	ld := newTestDispatcher()
+	mgr := admission.New(nil)
+	mgr.SetUsers([]admission.User{{ID: 1, UUID: "u", DeviceLimit: 1}})
+	ld.SetSessionManager(mgr)
+	email := userEmail(1)
+	ld.UpdateLimits(map[string]int{email: 1}, map[string]int{email: 1}, nil)
+
+	dest := xnet.Destination{Network: xnet.Network_TCP, Address: xnet.DomainAddress("example.com"), Port: 443}
+
+	// Non-IP source address (domain/nil) must fail closed without panicking on .IP().
+	ctxDomain := session.ContextWithInbound(context.Background(), &session.Inbound{
+		User:   &protocol.MemoryUser{Email: email},
+		Source: xnet.Destination{Network: xnet.Network_TCP, Address: xnet.DomainAddress("relay.invalid"), Port: 1234},
+	})
+	if _, _, _, _, err := ld.identifyAndCheck(ctxDomain, dest); err == nil {
+		t.Fatal("expected non-IP source address to be rejected safely")
+	}
+
+	// IPv4-mapped IPv6 address must canonicalize via Unmap() to plain IPv4 string.
+	mapped := stdnet.ParseIP("::ffff:203.0.113.42").To16()
+	ctxMapped := session.ContextWithInbound(context.Background(), &session.Inbound{
+		User:   &protocol.MemoryUser{Email: email},
+		Source: xnet.Destination{Network: xnet.Network_TCP, Address: xnet.IPAddress(mapped), Port: 5000},
+	})
+	_, sourceIP, _, res, err := ld.identifyAndCheck(ctxMapped, dest)
+	if err != nil {
+		t.Fatalf("unexpected error for valid IPv4-mapped IPv6: %v", err)
+	}
+	if res != nil {
+		res.Close()
+	}
+	if sourceIP != "203.0.113.42" {
+		t.Fatalf("sourceIP = %q, want canonical 203.0.113.42", sourceIP)
 	}
 }

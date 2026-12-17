@@ -182,6 +182,8 @@ func run(args []string) error {
 		return runService(args)
 	case "upgrade":
 		return runUpgrade(args[1:])
+	case "rollback":
+		return runRollback(args[1:])
 	case "uninstall":
 		return runUninstall(args[1:])
 	case "version", "-v", "--version":
@@ -214,6 +216,7 @@ func printUsage() {
   xbctl bind remove-node --panel URL --node-id ID
   xbctl bind remove-machine --panel URL --machine-id ID
   xbctl upgrade [--version VERSION]
+  xbctl rollback
   xbctl uninstall [--purge] [--yes]
   xbctl version
 
@@ -453,10 +456,9 @@ func runUpgrade(args []string) error {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("xbctl version check failed: %s", string(out)))
 	}
 
-	// Backup existing binaries
-	backupBinary := defaultBinaryPath + ".bak"
-	backupCLI := defaultCLIPath + ".bak"
-	// Backup existing binaries
+	// Backup existing binaries (retain .prev for manual or post-healthcheck rollback)
+	backupBinary := defaultBinaryPath + ".prev"
+	backupCLI := defaultCLIPath + ".prev"
 	if fileExists(defaultBinaryPath) {
 		if err := copyFile(defaultBinaryPath, backupBinary); err != nil {
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup binary: %w", err))
@@ -474,7 +476,7 @@ func runUpgrade(args []string) error {
 	}
 	if err := os.Rename(newCLI, defaultCLIPath); err != nil {
 		if fileExists(backupBinary) {
-			os.Rename(backupBinary, defaultBinaryPath)
+			_ = copyFile(backupBinary, defaultBinaryPath)
 		}
 		os.Remove(newCLI)
 		return fmt.Errorf("replace xbctl: %w", err)
@@ -484,39 +486,26 @@ func runUpgrade(args []string) error {
 	os.Remove("/usr/bin/xbctl")
 	os.Symlink(defaultCLIPath, "/usr/bin/xbctl")
 
-	// Restart service
+	// Restart service and verify /healthz
 	fmt.Println("Restarting service...")
 	runCommand("systemctl", "daemon-reload")
-	if err := runCommand("systemctl", "restart", serviceName); err != nil {
-		fmt.Println("Restart failed, rolling back...")
-		rollbackOK := true
-		if fileExists(backupBinary) {
-			if e := os.Rename(backupBinary, defaultBinaryPath); e != nil {
-				fmt.Printf("Warning: rollback binary failed: %v\n", e)
-				rollbackOK = false
-			}
-		}
-		if fileExists(backupCLI) {
-			if e := os.Rename(backupCLI, defaultCLIPath); e != nil {
-				fmt.Printf("Warning: rollback xbctl failed: %v\n", e)
-				rollbackOK = false
-			}
+	restartErr := runCommand("systemctl", "restart", serviceName)
+	if restartErr == nil {
+		restartErr = waitForLocalHealth(15 * time.Second)
+	}
+	if restartErr != nil {
+		fmt.Printf("Upgrade verification failed (%v), rolling back to .prev...\n", restartErr)
+		if rbErr := rollbackBinaries(defaultBinaryPath, defaultCLIPath); rbErr != nil {
+			return fmt.Errorf("upgrade failed (%v) and rollback failed (%v)", restartErr, rbErr)
 		}
 		runCommand("systemctl", "daemon-reload")
 		if e := runCommand("systemctl", "restart", serviceName); e != nil {
 			return fmt.Errorf("upgrade and rollback restart both failed: %w", e)
 		}
-		if rollbackOK {
-			return errors.New("upgrade failed: service restart failed, rolled back successfully")
-		}
-		return errors.New("upgrade failed: partial rollback, check binary state manually")
+		return fmt.Errorf("upgrade failed (%v); rolled back successfully to .prev", restartErr)
 	}
 
-	// Clean up backups
-	os.Remove(backupBinary)
-	os.Remove(backupCLI)
-
-	// Update install-meta.json
+	// Update install-meta.json (keep .prev for manual xbctl rollback)
 	newVer := "unknown"
 	if out, err := exec.Command(defaultBinaryPath, "-v").CombinedOutput(); err == nil {
 		newVer = strings.TrimSpace(string(out))
@@ -528,6 +517,69 @@ func runUpgrade(args []string) error {
 
 	fmt.Printf("Upgrade complete (version: %s)\n", newVer)
 	return nil
+}
+
+func runRollback(args []string) error {
+	_ = args
+	if err := ensureRoot("rollback"); err != nil {
+		return err
+	}
+	if err := rollbackBinaries(defaultBinaryPath, defaultCLIPath); err != nil {
+		return err
+	}
+	os.Remove("/usr/bin/xbctl")
+	os.Symlink(defaultCLIPath, "/usr/bin/xbctl")
+	runCommand("systemctl", "daemon-reload")
+	if err := runCommand("systemctl", "restart", serviceName); err != nil {
+		return fmt.Errorf("rollback restart failed: %w", err)
+	}
+	if err := waitForLocalHealth(15 * time.Second); err != nil {
+		return fmt.Errorf("rollback service unhealthy: %w", err)
+	}
+	fmt.Println("Rollback complete")
+	return nil
+}
+
+func rollbackBinaries(binaryPath, cliPath string) error {
+	prevBinary := binaryPath + ".prev"
+	if !fileExists(prevBinary) {
+		return fmt.Errorf("no previous binary backup found at %s", prevBinary)
+	}
+	tmpBin := binaryPath + ".rollback.tmp"
+	if err := copyFile(prevBinary, tmpBin); err != nil {
+		return fmt.Errorf("stage rollback binary: %w", err)
+	}
+	if err := os.Rename(tmpBin, binaryPath); err != nil {
+		os.Remove(tmpBin)
+		return fmt.Errorf("restore binary: %w", err)
+	}
+
+	prevCLI := cliPath + ".prev"
+	if fileExists(prevCLI) {
+		tmpCLI := cliPath + ".rollback.tmp"
+		if err := copyFile(prevCLI, tmpCLI); err != nil {
+			return fmt.Errorf("stage rollback xbctl: %w", err)
+		}
+		if err := os.Rename(tmpCLI, cliPath); err != nil {
+			os.Remove(tmpCLI)
+			return fmt.Errorf("restore xbctl: %w", err)
+		}
+	}
+	return nil
+}
+
+func waitForLocalHealth(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		status := healthStatus()
+		if status == "disabled" || status == "ok" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("health check timed out (status=%s)", status)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
 }
 
 func runUninstall(args []string) error {
@@ -665,22 +717,66 @@ func verifyFileSHA256(filePath string, checksumsData []byte, artifactName string
 }
 
 func downloadFile(url, dest string) error {
-	client := &http.Client{Timeout: 120 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return err
+	client := &http.Client{Timeout: 300 * time.Second}
+	return downloadFileWithClient(client, url, dest)
+}
+
+func downloadFileWithClient(client *http.Client, url, dest string) error {
+	partPath := dest + ".part"
+	var offset int64
+	if info, err := os.Stat(partPath); err == nil && info.Size() > 0 {
+		offset = info.Size()
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequest("GET", url, nil)
+		if err != nil {
+			return err
+		}
+		if offset > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+			resp.Body.Close()
+			_ = os.Remove(partPath)
+			offset = 0
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			return fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+		}
+
+		flags := os.O_CREATE | os.O_WRONLY
+		if resp.StatusCode == http.StatusPartialContent && offset > 0 {
+			flags |= os.O_APPEND
+		} else {
+			flags |= os.O_TRUNC
+		}
+
+		f, err := os.OpenFile(partPath, flags, 0o644)
+		if err != nil {
+			resp.Body.Close()
+			return err
+		}
+		_, copyErr := io.Copy(f, resp.Body)
+		closeErr := f.Close()
+		resp.Body.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		return os.Rename(partPath, dest)
 	}
-	f, err := os.Create(dest)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return err
+	return fmt.Errorf("failed to download %s after range reset", url)
 }
 
 func cleanupFiles(a, b string, err error) error {

@@ -185,6 +185,13 @@ func (b *xrayProxyProtoBridge) handleConn(c net.Conn) {
 	defer b.wg.Done()
 	defer c.Close()
 
+	if ppConn, ok := c.(*proxyproto.Conn); ok {
+		hdr := ppConn.ProxyHeader()
+		if hdr == nil || hdr.Command != proxyproto.PROXY {
+			return
+		}
+	}
+
 	up, err := net.DialTimeout("tcp", b.targetAddr, 5*time.Second)
 	if err != nil {
 		return

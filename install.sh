@@ -29,6 +29,7 @@ ACTION="${DEFAULT_ACTION}"
 MODE=""
 PANEL_URL=""
 TOKEN=""
+ENROLL_TOKEN=""
 NODE_ID=""
 NODE_TYPE=""
 MACHINE_ID=""
@@ -208,7 +209,7 @@ parse_args() {
     local positional=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            install|upgrade|uninstall|status|help)
+            install|upgrade|uninstall|rollback|status|help)
                 ACTION="$1"
                 shift
                 ;;
@@ -222,6 +223,10 @@ parse_args() {
                 ;;
             --token|-t)
                 TOKEN="$2"
+                shift 2
+                ;;
+            --enroll-token)
+                ENROLL_TOKEN="$2"
                 shift 2
                 ;;
             --node-id|-n)
@@ -412,10 +417,44 @@ validate_positive_int() {
     fi
 }
 
+exchange_enroll_token() {
+    local enroll_url="${PANEL_URL%/}/api/v2/server/machine/enroll"
+    local payload raw_resp status body exchanged=""
+    payload=$(printf '{"machine_id":%d,"enroll_token":"%s"}' "$MACHINE_ID" "$ENROLL_TOKEN")
+    log_step "Exchanging single-use enrollment token with panel"
+    if ! raw_resp=$(curl -sS --connect-timeout 15 --max-time 30 \
+        -H "Content-Type: application/json" -H "Accept: application/json" \
+        -X POST -d "$payload" -w "\n%{http_code}" "$enroll_url"); then
+        log_error "Enrollment request failed"
+        exit 1
+    fi
+    status=$(echo "$raw_resp" | tail -n1)
+    body=$(echo "$raw_resp" | sed '$d')
+    if [ "$status" != "200" ]; then
+        log_error "Enrollment token rejected (HTTP ${status})"
+        exit 1
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        exchanged=$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("token",""))' 2>/dev/null || true)
+    else
+        exchanged=$(printf '%s' "$body" | grep -oE '"token"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n1 | sed -E 's/.*"token"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')
+    fi
+    if [ -z "$exchanged" ]; then
+        log_error "Enrollment response did not contain a valid machine token"
+        exit 1
+    fi
+    TOKEN="$exchanged"
+}
+
 validate_install_request() {
     if [ -z "$PANEL_URL" ]; then
         log_error "Panel URL is required"
         exit 1
+    fi
+    if [ -z "$TOKEN" ] && [ -n "$ENROLL_TOKEN" ]; then
+        MODE="machine"
+        validate_positive_int "Machine ID" "$MACHINE_ID"
+        exchange_enroll_token
     fi
     if [ -z "$TOKEN" ]; then
         log_error "Token is required"
@@ -543,7 +582,7 @@ stage_binary() {
     else
         resolve_download_url "$artifact"
         log_step "Downloading binary: ${DOWNLOAD_URL}"
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
+        if ! curl -fsSL -C - --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$staged"; then
             log_error "Failed to download binary from ${DOWNLOAD_URL}"
             exit 1
         fi
@@ -577,7 +616,7 @@ stage_xbctl() {
     else
         resolve_download_url "$artifact"
         log_step "Downloading xbctl: ${DOWNLOAD_URL}"
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
+        if ! curl -fsSL -C - --retry 3 --retry-delay 2 "$DOWNLOAD_URL" -o "$staged"; then
             log_error "Failed to download xbctl from ${DOWNLOAD_URL}"
             exit 1
         fi
@@ -858,11 +897,42 @@ perform_upgrade() {
     systemctl daemon-reload
     systemctl restart "$SERVICE_NAME"
     if ! wait_for_health; then
-        log_error "Upgrade health check failed"
+        log_error "Upgrade health check failed, rolling back"
         show_recent_logs
+        perform_rollback
         return 1
     fi
     log_info "Upgrade succeeded"
+}
+
+perform_rollback() {
+    local latest_backup=""
+    if [ -d "$BACKUP_DIR" ]; then
+        latest_backup=$(ls -1dt "${BACKUP_DIR}"/* 2>/dev/null | head -n1 || true)
+    fi
+    if [ -n "$latest_backup" ] && [ -f "${latest_backup}/${APP_NAME}" ]; then
+        log_step "Restoring backup from ${latest_backup}"
+        stop_existing_service
+        install -m 755 "${latest_backup}/${APP_NAME}" "$BINARY_PATH"
+        [ -f "${latest_backup}/xbctl" ] && install -m 755 "${latest_backup}/xbctl" "$CLI_PATH"
+        [ -f "${latest_backup}/${SERVICE_NAME}" ] && install -m 644 "${latest_backup}/${SERVICE_NAME}" "$SERVICE_PATH"
+        ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true
+        systemctl daemon-reload
+        systemctl restart "$SERVICE_NAME"
+        if ! wait_for_health; then
+            log_error "Rollback health check failed"
+            show_recent_logs
+            return 1
+        fi
+        log_info "Rollback succeeded from ${latest_backup}"
+        return 0
+    fi
+    if [ -x "$CLI_PATH" ] && [ -f "${BINARY_PATH}.prev" ]; then
+        "$CLI_PATH" rollback
+        return $?
+    fi
+    log_error "No backup found to roll back"
+    return 1
 }
 
 confirm_uninstall() {
@@ -941,6 +1011,9 @@ main() {
             ;;
         upgrade)
             perform_upgrade
+            ;;
+        rollback)
+            perform_rollback
             ;;
         uninstall)
             perform_uninstall

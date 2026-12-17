@@ -411,3 +411,10 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 	data, _ := json.Marshal(payload)
 	p.ws.SendRaw(panel.WSEventReportDevices, data)
 }
+
+func (p *machineNodePush) SendSyncAck(event string, revision, deliveryID int64, ok bool, errMsg string) {
+	if p.ws == nil {
+		return
+	}
+	p.ws.SendSyncAck(p.nodeID, event, revision, deliveryID, ok, errMsg)
+}

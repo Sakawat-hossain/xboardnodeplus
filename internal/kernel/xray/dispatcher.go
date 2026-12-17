@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"io"
+	"net/netip"
 
 	"reflect"
 
@@ -134,7 +135,14 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 		return "", "", false, nil, admission.ErrDenied
 	}
 	email = si.User.Email
-	sourceIP = si.Source.Address.IP().String()
+	if si.Source.Address == nil || !si.Source.Address.Family().IsIP() {
+		return "", "", false, nil, admission.ErrDenied
+	}
+	if addr, ok := netip.AddrFromSlice(si.Source.Address.IP()); ok {
+		sourceIP = addr.Unmap().String()
+	} else {
+		sourceIP = si.Source.Address.IP().String()
+	}
 	isTCP = dest.Network == net.Network_TCP
 	if d.checkDeviceLimit(email, sourceIP, isTCP) {
 		return "", "", false, nil, admission.ErrDenied

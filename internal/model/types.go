@@ -46,6 +46,7 @@ type NodeSpec struct {
 	Multiplex                 *MultiplexConfig
 	AcceptProxyProtocol       bool
 	ProxyProtocolTrustedCIDRs []string
+	DeviceIdentity            string
 }
 
 type OutboundConfig struct {

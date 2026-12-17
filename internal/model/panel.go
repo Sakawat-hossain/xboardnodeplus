@@ -123,6 +123,7 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
 		Multiplex:                 multiplex,
 		AcceptProxyProtocol:       nc.AcceptProxyProtocol,
 		ProxyProtocolTrustedCIDRs: cloneStringSlice(nc.ProxyProtocolTrustedCIDRs),
+		DeviceIdentity:            nc.DeviceIdentity,
 	}
 }
 
@@ -263,6 +264,7 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
 		Multiplex:           multiplex,
 		AcceptProxyProtocol:       n.AcceptProxyProtocol,
 		ProxyProtocolTrustedCIDRs: cloneStringSlice(n.ProxyProtocolTrustedCIDRs),
+		DeviceIdentity:            n.DeviceIdentity,
 	}
 }
 

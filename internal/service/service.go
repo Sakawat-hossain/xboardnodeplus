@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ import (
 	"xboardplus.local/node/internal/monitor"
 	"xboardplus.local/node/internal/nlog"
 	"xboardplus.local/node/internal/panel"
+	"xboardplus.local/node/internal/queue"
 	"xboardplus.local/node/internal/tracker"
 )
 
@@ -37,6 +40,7 @@ type Service struct {
 	sink         controlplane.Sink
 	kernel       kernel.Kernel
 	tracker      *tracker.Tracker
+	trafficQueue *queue.TrafficQueue
 	limiter      *limiter.Limiter
 	speedTracker *limiter.SpeedTracker
 	cert         *cert.Manager
@@ -163,6 +167,15 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	}
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
+	queuePath := ""
+	if cfg.Kernel.ConfigDir != "" {
+		queuePath = filepath.Join(cfg.Kernel.ConfigDir, "state", "traffic-queue.json")
+	}
+	tq, err := queue.NewTrafficQueue(queuePath)
+	if err != nil {
+		nlog.Core().Warn("failed to open persistent traffic queue, falling back to memory queue", "path", queuePath, "error", err)
+		tq, _ = queue.NewTrafficQueue("")
+	}
 
 	return &Service{
 		sessions:     sessions,
@@ -171,6 +184,7 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		sink:         cp,
 		kernel:       k,
 		tracker:      tracker.New(),
+		trafficQueue: tq,
 		limiter:      l,
 		speedTracker: st,
 		cert:         certMgr,
@@ -343,6 +357,14 @@ func (s *Service) applyRemoteOverrides(ctx context.Context, nc *model.NodeSpec) 
 		return false
 	}
 
+	if s.sessions != nil {
+		effectiveIdentity := nc.DeviceIdentity
+		if effectiveIdentity == "" {
+			effectiveIdentity = s.cfg.Node.DeviceIdentity
+		}
+		s.sessions.SetOpaque(effectiveIdentity == "opaque_relay")
+	}
+
 	// Dynamic Log Level (Kernel)
 	if nc.KernelLogLevel != "" && nc.KernelLogLevel != s.cfg.Kernel.LogLevel {
 		nlog.Core().Info("cert: kernel log level override", "old", s.cfg.Kernel.LogLevel, "new", nc.KernelLogLevel)
@@ -423,13 +445,28 @@ func (s *Service) drainMachineMailbox(ctx context.Context) {
 	}
 	state := s.machineMailbox.DrainIfReady()
 	if state.HasConfig {
-		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncConfig, Config: state.Config})
+		s.handleWSEvent(ctx, controlplane.Event{
+			Type:       controlplane.EventSyncConfig,
+			Config:     state.Config,
+			Revision:   state.ConfigRevision,
+			DeliveryID: state.ConfigDeliveryID,
+		})
 	}
 	if state.HasUsers {
-		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncUsers, Users: state.Users})
+		s.handleWSEvent(ctx, controlplane.Event{
+			Type:       controlplane.EventSyncUsers,
+			Users:      state.Users,
+			Revision:   state.UsersRevision,
+			DeliveryID: state.UsersDeliveryID,
+		})
 	}
 	if state.HasDevices {
-		s.handleWSEvent(ctx, controlplane.Event{Type: controlplane.EventSyncDevices, DeviceUsers: state.DeviceUsers})
+		s.handleWSEvent(ctx, controlplane.Event{
+			Type:        controlplane.EventSyncDevices,
+			DeviceUsers: state.DeviceUsers,
+			Revision:    state.DevicesRevision,
+			DeliveryID:  state.DevicesDeliveryID,
+		})
 	}
 	if state.NeedsReconcile {
 		s.requestWSResync(ctx, "machine_mailbox_reconcile")
@@ -550,6 +587,23 @@ func (s *Service) wsDiscovery(ctx context.Context) {
 	}
 }
 
+func (s *Service) sendSyncAck(event controlplane.Event, ok bool, applyErr error) {
+	if event.Revision == 0 && event.DeliveryID == 0 {
+		return
+	}
+	s.metricsMu.RLock()
+	wsClient := s.wsClient
+	s.metricsMu.RUnlock()
+	if wsClient == nil {
+		return
+	}
+	errMsg := ""
+	if applyErr != nil {
+		errMsg = applyErr.Error()
+	}
+	wsClient.SendSyncAck(string(event.Type), event.Revision, event.DeliveryID, ok, errMsg)
+}
+
 // handleWSEvent processes data events received via WebSocket
 func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	switch event.Type {
@@ -559,10 +613,12 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		}
 		newConfigHash := computeConfigHash(event.Config)
 		if newConfigHash == s.lastConfigHash {
+			s.sendSyncAck(event, true, nil)
 			return
 		}
 		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
+			s.sendSyncAck(event, false, err)
 			return
 		}
 		// Initialize nodeLog on first config
@@ -575,7 +631,8 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		s.metricsMu.Unlock()
 		s.lastConfigHash = newConfigHash
 		s.applyRemoteOverrides(ctx, event.Config)
-		s.applyChanges(ctx, true, false)
+		err := s.applyChanges(ctx, true, false)
+		s.sendSyncAck(event, err == nil, err)
 
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
@@ -583,12 +640,14 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		}
 		newHash := computeUserHash(event.Users)
 		if newHash == s.lastUserHash {
+			s.sendSyncAck(event, true, nil)
 			return
 		}
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users updated, %d users", len(event.Users)))
 		}
-		s.applyUserUpdate(ctx, event.Users, newHash)
+		err := s.applyUserUpdate(ctx, event.Users, newHash)
+		s.sendSyncAck(event, err == nil, err)
 
 	case controlplane.EventSyncUserDelta:
 		if len(event.DeltaUsers) == 0 {
@@ -597,12 +656,14 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if s.nodeLog != nil {
 			s.nodeLog.Info(fmt.Sprintf("users delta: %s, %d users", event.DeltaAction, len(event.DeltaUsers)))
 		}
-		s.applyUserDelta(ctx, event.DeltaAction, event.DeltaUsers)
+		err := s.applyUserDelta(ctx, event.DeltaAction, event.DeltaUsers)
+		s.sendSyncAck(event, err == nil, err)
 
 	case controlplane.EventSyncDevices:
 		// Sync global device state
 		if event.DeviceUsers != nil {
 			s.kernel.UpdateGlobalDevices(event.DeviceUsers)
+			s.sendSyncAck(event, true, nil)
 		}
 
 	default:
@@ -789,7 +850,7 @@ func (s *Service) checkCertRenewal(ctx context.Context) {
 
 // applyUserUpdate replaces the full user set and hot-swaps the kernel.
 // Called from WS sync.users and REST polling.
-func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) {
+func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, newHash string) error {
 	if users == nil {
 		users = []model.UserSpec{}
 	}
@@ -800,7 +861,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 			if newHash != "" {
 				s.lastUserHash = newHash
 			}
-			return
+			return nil
 		}
 		prevUsers, prevHash := s.prepareUserState(users)
 		if newHash != "" {
@@ -808,8 +869,9 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		}
 		if !s.startKernel(s.lastConfig, users) {
 			s.restoreUserState(prevUsers, prevHash)
+			return fmt.Errorf("start kernel with %d users failed", len(users))
 		}
-		return
+		return nil
 	}
 
 	if len(users) == 0 {
@@ -822,7 +884,7 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		}
 		s.kernel.Stop()
 		s.appliedState.Users = nil
-		return
+		return nil
 	}
 
 	prevUsers, prevHash := s.prepareUserState(users)
@@ -831,8 +893,9 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		nlog.Core().Warn(fmt.Sprintf("UpdateUsers failed, restarting kernel: %v", err))
 		if !s.startKernel(s.lastConfig, users) {
 			s.restoreUserState(prevUsers, prevHash)
+			return fmt.Errorf("restart kernel after UpdateUsers failure (%v) failed", err)
 		}
-		return
+		return nil
 	}
 	if newHash != "" {
 		s.lastUserHash = newHash
@@ -840,29 +903,31 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 	if s.nodeLog != nil && (added > 0 || removed > 0) {
 		s.nodeLog.Info(fmt.Sprintf("users updated: +%d -%d", added, removed))
 	}
+	return nil
 }
 
 // applyUserDelta applies an incremental user change (add or remove) directly
 // via the kernel's atomic user API. Kernel updates run before updateUserState.
-func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers []model.UserSpec) {
+func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers []model.UserSpec) error {
 	switch action {
 	case "add":
 		// Defensive check for empty or nil deltaUsers
 		if len(deltaUsers) == 0 {
-			return
+			return nil
 		}
 		merged := mergeUsers(s.lastUsers, deltaUsers)
 
 		if !s.kernel.IsRunning() {
 			if s.lastConfig == nil || len(merged) == 0 {
 				s.updateUserState(merged)
-				return
+				return nil
 			}
 			prevUsers, prevHash := s.prepareUserState(merged)
 			if !s.startKernel(s.lastConfig, merged) {
 				s.restoreUserState(prevUsers, prevHash)
+				return fmt.Errorf("start kernel on user add delta failed")
 			}
-			return
+			return nil
 		}
 
 		uuidChanged := false
@@ -886,9 +951,10 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 				nlog.Core().Warn(fmt.Sprintf("UpdateUsers for UUID reset failed: %v, restarting kernel", err))
 				if !s.startKernel(s.lastConfig, merged) {
 					s.restoreUserState(prevUsers, prevHash)
+					return fmt.Errorf("restart kernel for UUID reset failed: %w", err)
 				}
 			}
-			return
+			return nil
 		}
 
 		added, err := s.kernel.AddUsers(deltaUsers)
@@ -897,23 +963,24 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			if _, _, err := s.kernel.UpdateUsers(merged); err != nil {
 				nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v", err))
 				s.restoreUserState(prevUsers, prevHash)
-				return
+				return err
 			}
 		}
 		if s.nodeLog != nil && added > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users added: +%d", added))
 		}
+		return nil
 
 	case "remove":
 		// Defensive check for empty or nil deltaUsers
 		if len(deltaUsers) == 0 {
-			return
+			return nil
 		}
 		filtered := subtractUsers(s.lastUsers, deltaUsers)
 
 		if !s.kernel.IsRunning() {
 			s.updateUserState(filtered)
-			return
+			return nil
 		}
 
 		if len(filtered) == 0 {
@@ -923,7 +990,7 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			}
 			s.kernel.Stop()
 			s.appliedState.Users = nil
-			return
+			return nil
 		}
 
 		prevUsers, prevHash := s.prepareUserState(filtered)
@@ -933,15 +1000,17 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			if _, _, err := s.kernel.UpdateUsers(filtered); err != nil {
 				nlog.Core().Error(fmt.Sprintf("UpdateUsers fallback failed: %v", err))
 				s.restoreUserState(prevUsers, prevHash)
-				return
+				return err
 			}
 		}
 		if s.nodeLog != nil && removed > 0 {
 			s.nodeLog.Info(fmt.Sprintf("users removed: -%d", removed))
 		}
+		return nil
 
 	default:
 		nlog.Core().Warn(fmt.Sprintf("unknown user delta action: %s", action))
+		return fmt.Errorf("unknown user delta action: %s", action)
 	}
 }
 
@@ -993,9 +1062,9 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 
 // applyChanges applies config changes to the kernel. User-only changes are
 // handled by applyUserUpdate/applyUserDelta directly via the atomic user API.
-func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) {
+func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) error {
 	if !configChanged {
-		return
+		return nil
 	}
 
 	if s.lastConfig == nil || len(s.lastUsers) == 0 {
@@ -1003,7 +1072,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 			s.kernel.Stop()
 			s.appliedState.Users = nil
 		}
-		return
+		return nil
 	}
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
@@ -1011,17 +1080,23 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 	if configChanged && s.kernel.IsRunning() {
 		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
-			s.startKernel(s.lastConfig, s.lastUsers)
-		} else {
-			s.appliedState.Config = s.lastConfig
-			s.appliedState.Users = s.lastUsers
-			if s.nodeLog != nil {
-				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
+			if !s.startKernel(s.lastConfig, s.lastUsers) {
+				return fmt.Errorf("reload (%v) and kernel restart both failed", err)
 			}
+			return nil
 		}
+		s.appliedState.Config = s.lastConfig
+		s.appliedState.Users = s.lastUsers
+		if s.nodeLog != nil {
+			s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
+		}
+		return nil
 	} else if !s.kernel.IsRunning() {
-		s.startKernel(s.lastConfig, s.lastUsers)
+		if !s.startKernel(s.lastConfig, s.lastUsers) {
+			return fmt.Errorf("start kernel failed")
+		}
 	}
+	return nil
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {
@@ -1064,6 +1139,12 @@ func (s *Service) pushReportAsync() {
 	}
 
 	traffic := s.tracker.FlushTraffic()
+	if s.trafficQueue != nil && len(traffic) > 0 {
+		if _, err := s.trafficQueue.Enqueue(traffic); err != nil {
+			nlog.Core().Warn("failed to persist traffic batch, restoring to tracker", "error", err)
+			s.tracker.RestoreTraffic(traffic)
+		}
+	}
 	aliveIPs := s.tracker.FlushAliveIPs()
 	online := s.tracker.CurrentOnline()
 	status := monitor.Collect()
@@ -1072,19 +1153,7 @@ func (s *Service) pushReportAsync() {
 
 	go func() {
 		defer s.pushActive.Store(false)
-		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-			nlog.Core().Warn("failed to push report", "error", err)
-			if len(traffic) > 0 {
-				s.tracker.RestoreTraffic(traffic)
-			}
-			if aliveIPs != nil {
-				s.tracker.RestoreAliveIPs(aliveIPs)
-			}
-			s.pushBackoff.onFailure()
-			return
-		}
-		s.pushBackoff.onSuccess()
-		nlog.ReportPushed(len(traffic), len(online))
+		s.sendQueuedReports(aliveIPs, online, status, metrics, true)
 	}()
 }
 
@@ -1093,15 +1162,101 @@ func (s *Service) pushReportSync() {
 	if !s.sink.SupportsReporting() {
 		return
 	}
+	deadline := time.Now().Add(5 * time.Second)
+	for s.pushActive.Load() && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+
 	traffic := s.tracker.FlushTraffic()
+	if s.trafficQueue != nil && len(traffic) > 0 {
+		if _, err := s.trafficQueue.Enqueue(traffic); err != nil {
+			nlog.Core().Warn("failed to persist final traffic batch", "error", err)
+		}
+	}
 	aliveIPs := s.tracker.FlushAliveIPs()
 	online := s.tracker.CurrentOnline()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
 
-	if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
-		nlog.Core().Warn("failed to push final report", "error", err)
+	s.sendQueuedReports(aliveIPs, online, status, metrics, false)
+}
+
+func (s *Service) sendQueuedReports(aliveIPs map[int][]string, online map[int]int, status monitor.Status, metrics map[string]interface{}, updateBackoff bool) {
+	if s.trafficQueue == nil || s.trafficQueue.PendingLen() == 0 {
+		if err := s.sink.Report(controlplane.ReportPayload{
+			Alive:   aliveIPs,
+			Online:  online,
+			CPU:     status.CPU,
+			Mem:     [2]uint64{status.MemTotal, status.MemUsed},
+			Swap:    [2]uint64{status.SwapTotal, status.SwapUsed},
+			Disk:    [2]uint64{status.DiskTotal, status.DiskUsed},
+			Metrics: metrics,
+		}); err != nil {
+			nlog.Core().Warn("failed to push report", "error", err)
+			if aliveIPs != nil {
+				s.tracker.RestoreAliveIPs(aliveIPs)
+			}
+			if updateBackoff {
+				s.pushBackoff.onFailure()
+			}
+			return
+		}
+		if updateBackoff {
+			s.pushBackoff.onSuccess()
+		}
+		nlog.ReportPushed(0, len(online))
+		return
+	}
+
+	first := true
+	for {
+		batch, ok := s.trafficQueue.Peek()
+		if !ok {
+			break
+		}
+		payload := controlplane.ReportPayload{
+			ReportID: batch.ReportID,
+			Traffic:  batch.Traffic,
+			CPU:      status.CPU,
+			Mem:      [2]uint64{status.MemTotal, status.MemUsed},
+			Swap:     [2]uint64{status.SwapTotal, status.SwapUsed},
+			Disk:     [2]uint64{status.DiskTotal, status.DiskUsed},
+			Metrics:  metrics,
+		}
+		if first {
+			payload.Alive = aliveIPs
+			payload.Online = online
+		}
+
+		err := s.sink.Report(payload)
+		if err == nil {
+			_ = s.trafficQueue.Ack(batch.ReportID)
+			nlog.ReportPushed(len(batch.Traffic), len(payload.Online))
+			first = false
+			continue
+		}
+
+		if errors.Is(err, panel.ErrReportConflict) {
+			nlog.Core().Error("traffic report conflict (HTTP 409), quarantining batch", "report_id", batch.ReportID, "error", err)
+			_ = s.trafficQueue.Quarantine(batch.ReportID, err.Error())
+			first = false
+			continue
+		}
+
+		// Keep batch in durable queue without calling RestoreTraffic so fresh traffic stays separate.
+		nlog.Core().Warn("failed to push queued traffic report; will replay same report_id", "report_id", batch.ReportID, "error", err)
+		if first && aliveIPs != nil {
+			s.tracker.RestoreAliveIPs(aliveIPs)
+		}
+		if updateBackoff {
+			s.pushBackoff.onFailure()
+		}
+		return
+	}
+
+	if updateBackoff {
+		s.pushBackoff.onSuccess()
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"xboardplus.local/node/internal/buildinfo"
 	"xboardplus.local/node/internal/nlog"
 )
 
@@ -23,6 +24,7 @@ const (
 	WSEventSyncDevices   = "sync.devices"   // panel → node: global device state
 	WSEventSyncNodes     = "sync.nodes"     // panel → machine: node list changed
 	WSEventReportDevices = "report.devices" // node → panel: report device snapshot
+	WSEventSyncAck       = "sync.ack"       // node → panel: sync apply confirmation
 )
 
 // WSEvent is a parsed data event delivered to the service layer.
@@ -36,6 +38,8 @@ type WSEvent struct {
 	// Device sync fields
 	DeviceUsers map[int][]string // userID -> IPs (for sync.devices)
 	NodeID      int
+	Revision    int64
+	DeliveryID  int64
 
 	// Machine node discovery fields (for sync.nodes)
 	Nodes []MachineNode
@@ -55,29 +59,37 @@ type wsMessage struct {
 
 // Payload structures for data events.
 type syncConfigPayload struct {
-	Config    NodeConfig `json:"config"`
-	Timestamp int64      `json:"timestamp"`
-	NodeID    int        `json:"node_id"`
+	Config     NodeConfig `json:"config"`
+	Timestamp  int64      `json:"timestamp"`
+	NodeID     int        `json:"node_id"`
+	Revision   int64      `json:"revision"`
+	DeliveryID int64      `json:"delivery_id"`
 }
 
 type syncUsersPayload struct {
-	Users     []User `json:"users"`
-	Timestamp int64  `json:"timestamp"`
-	NodeID    int    `json:"node_id"`
+	Users      []User `json:"users"`
+	Timestamp  int64  `json:"timestamp"`
+	NodeID     int    `json:"node_id"`
+	Revision   int64  `json:"revision"`
+	DeliveryID int64  `json:"delivery_id"`
 }
 
 type syncUserDeltaPayload struct {
-	Action    string `json:"action"`
-	Users     []User `json:"users"`
-	Timestamp int64  `json:"timestamp"`
-	NodeID    int    `json:"node_id"`
+	Action     string `json:"action"`
+	Users      []User `json:"users"`
+	Timestamp  int64  `json:"timestamp"`
+	NodeID     int    `json:"node_id"`
+	Revision   int64  `json:"revision"`
+	DeliveryID int64  `json:"delivery_id"`
 }
 
 // syncDevicesPayload carries global device state from panel.
 type syncDevicesPayload struct {
-	Users     map[int][]string `json:"users"`
-	Timestamp int64            `json:"timestamp"`
-	NodeID    int              `json:"node_id"`
+	Users      map[int][]string `json:"users"`
+	Timestamp  int64            `json:"timestamp"`
+	NodeID     int              `json:"node_id"`
+	Revision   int64            `json:"revision"`
+	DeliveryID int64            `json:"delivery_id"`
 }
 
 // syncNodesPayload carries the updated node list for a machine.
@@ -211,6 +223,11 @@ func (w *WSClient) connect(ctx context.Context) error {
 	q := u.Query()
 	q.Set("token", w.token)
 	q.Set("device_leases", "1")
+	q.Set("sync_ack", "1")
+	q.Set("report_id", "1")
+	if v := buildinfo.Version(); v != "" {
+		q.Set("agent_version", v)
+	}
 	if w.cfg.MachineID > 0 {
 		q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
 	} else {
@@ -395,6 +412,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 			return
 		}
 		event.Config = &p.Config
+		event.Revision = p.Revision
+		event.DeliveryID = p.DeliveryID
 		if p.NodeID > 0 {
 			event.NodeID = p.NodeID
 		} else if p.Config.NodeID > 0 {
@@ -413,6 +432,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		}
 		event.Users = p.Users
 		event.NodeID = p.NodeID
+		event.Revision = p.Revision
+		event.DeliveryID = p.DeliveryID
 
 	case WSEventSyncUserDelta:
 		nlog.Core().Debug("ws sync user delta event received")
@@ -432,6 +453,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		event.DeltaAction = p.Action
 		event.DeltaUsers = p.Users
 		event.NodeID = p.NodeID
+		event.Revision = p.Revision
+		event.DeliveryID = p.DeliveryID
 
 	case WSEventSyncDevices:
 		nlog.Core().Debug("ws sync devices event received")
@@ -442,6 +465,8 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		}
 		event.DeviceUsers = p.Users
 		event.NodeID = p.NodeID
+		event.Revision = p.Revision
+		event.DeliveryID = p.DeliveryID
 
 	case WSEventSyncNodes:
 		nlog.Core().Info("ws sync nodes event received (machine node list changed)")
@@ -536,4 +561,32 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 	default:
 		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
 	}
+}
+
+// SendSyncAck emits sync.ack confirming whether a revisioned sync frame was applied to the kernel.
+func (w *WSClient) SendSyncAck(nodeID int, eventName string, revision, deliveryID int64, ok bool, errMsg string) {
+	if !w.connected.Load() {
+		return
+	}
+	status := "applied"
+	if !ok {
+		status = "failed"
+	}
+	payload := map[string]interface{}{
+		"event":       eventName,
+		"revision":    revision,
+		"delivery_id": deliveryID,
+		"status":      status,
+	}
+	if nodeID > 0 {
+		payload["node_id"] = nodeID
+	}
+	if errMsg != "" {
+		payload["error"] = errMsg
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	w.SendRaw(WSEventSyncAck, data)
 }

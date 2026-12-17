@@ -477,6 +477,9 @@ func (c *Config) inheritFrom(parent *Config) {
 	if c.Node.DeviceReportInterval == 0 {
 		c.Node.DeviceReportInterval = parent.Node.DeviceReportInterval
 	}
+	if c.Node.DeviceIdentity == "" {
+		c.Node.DeviceIdentity = parent.Node.DeviceIdentity
+	}
 	// WS
 	if c.WS.StatusInterval == 0 {
 		c.WS.StatusInterval = parent.WS.StatusInterval

@@ -8,13 +8,19 @@ import (
 
 // MailboxState is the coalesced snapshot drained from a NodeMailbox.
 type MailboxState struct {
-	Config         *model.NodeSpec
-	Users          []model.UserSpec
-	DeviceUsers    map[int][]string
-	HasConfig      bool
-	HasUsers       bool
-	HasDevices     bool
-	NeedsReconcile bool
+	Config           *model.NodeSpec
+	Users            []model.UserSpec
+	DeviceUsers      map[int][]string
+	HasConfig        bool
+	HasUsers         bool
+	HasDevices       bool
+	NeedsReconcile   bool
+	ConfigRevision   int64
+	ConfigDeliveryID int64
+	UsersRevision    int64
+	UsersDeliveryID  int64
+	DevicesRevision  int64
+	DevicesDeliveryID int64
 }
 
 // NodeMailbox buffers WS events for a machine-mode node service that is not
@@ -31,6 +37,12 @@ type NodeMailbox struct {
 	dirtyDevices     bool
 	needsReconcile   bool
 	hasFullUserState bool
+	configRevision   int64
+	configDeliveryID int64
+	usersRevision    int64
+	usersDeliveryID  int64
+	devicesRevision  int64
+	devicesDeliveryID int64
 	notifyCh         chan struct{}
 }
 
@@ -69,6 +81,12 @@ func (m *NodeMailbox) Apply(event Event) {
 		if event.Config != nil {
 			m.config = cloneNodeSpec(event.Config)
 			m.dirtyConfig = true
+			if event.Revision > m.configRevision {
+				m.configRevision = event.Revision
+				m.configDeliveryID = event.DeliveryID
+			} else if m.configDeliveryID == 0 && event.DeliveryID > 0 {
+				m.configDeliveryID = event.DeliveryID
+			}
 			changed = true
 		}
 	case EventSyncUsers:
@@ -76,12 +94,24 @@ func (m *NodeMailbox) Apply(event Event) {
 			m.users = cloneUsers(event.Users)
 			m.dirtyUsers = true
 			m.hasFullUserState = true
+			if event.Revision > m.usersRevision {
+				m.usersRevision = event.Revision
+				m.usersDeliveryID = event.DeliveryID
+			} else if m.usersDeliveryID == 0 && event.DeliveryID > 0 {
+				m.usersDeliveryID = event.DeliveryID
+			}
 			changed = true
 		}
 	case EventSyncDevices:
 		if event.DeviceUsers != nil {
 			m.deviceUsers = cloneDeviceUsers(event.DeviceUsers)
 			m.dirtyDevices = true
+			if event.Revision > m.devicesRevision {
+				m.devicesRevision = event.Revision
+				m.devicesDeliveryID = event.DeliveryID
+			} else if m.devicesDeliveryID == 0 && event.DeliveryID > 0 {
+				m.devicesDeliveryID = event.DeliveryID
+			}
 			changed = true
 		}
 	case EventSyncUserDelta:
@@ -94,6 +124,12 @@ func (m *NodeMailbox) Apply(event Event) {
 				changed = true
 			} else {
 				m.dirtyUsers = true
+				if event.Revision > m.usersRevision {
+					m.usersRevision = event.Revision
+					m.usersDeliveryID = event.DeliveryID
+				} else if m.usersDeliveryID == 0 && event.DeliveryID > 0 {
+					m.usersDeliveryID = event.DeliveryID
+				}
 				changed = true
 			}
 		}
@@ -124,17 +160,29 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 	if m.dirtyConfig && m.config != nil {
 		state.Config = cloneNodeSpec(m.config)
 		state.HasConfig = true
+		state.ConfigRevision = m.configRevision
+		state.ConfigDeliveryID = m.configDeliveryID
 		m.dirtyConfig = false
+		m.configRevision = 0
+		m.configDeliveryID = 0
 	}
 	if m.dirtyUsers {
 		state.Users = cloneUsers(m.users)
 		state.HasUsers = true
+		state.UsersRevision = m.usersRevision
+		state.UsersDeliveryID = m.usersDeliveryID
 		m.dirtyUsers = false
+		m.usersRevision = 0
+		m.usersDeliveryID = 0
 	}
 	if m.dirtyDevices && m.deviceUsers != nil {
 		state.DeviceUsers = cloneDeviceUsers(m.deviceUsers)
 		state.HasDevices = true
+		state.DevicesRevision = m.devicesRevision
+		state.DevicesDeliveryID = m.devicesDeliveryID
 		m.dirtyDevices = false
+		m.devicesRevision = 0
+		m.devicesDeliveryID = 0
 	}
 	m.needsReconcile = false
 	return state

@@ -233,7 +233,8 @@ func (b *proxyProtoBridge) serveRaw() {
 
 func (b *proxyProtoBridge) handleRawConn(conn net.Conn) {
 	if ppConn, ok := conn.(*proxyproto.Conn); ok {
-		if ppConn.ProxyHeader() == nil {
+		hdr := ppConn.ProxyHeader()
+		if hdr == nil || hdr.Command != proxyproto.PROXY {
 			_ = conn.Close()
 			return
 		}
@@ -250,6 +251,13 @@ func (b *proxyProtoBridge) handleRawConn(conn net.Conn) {
 
 // NewConnectionEx implements adapter.V2RayServerTransportHandler.
 func (b *proxyProtoBridge) NewConnectionEx(ctx context.Context, conn net.Conn, source meta.Socksaddr, destination meta.Socksaddr, onClose N.CloseHandlerFunc) {
+	if ppConn, ok := conn.(*proxyproto.Conn); ok {
+		hdr := ppConn.ProxyHeader()
+		if hdr == nil || hdr.Command != proxyproto.PROXY {
+			_ = conn.Close()
+			return
+		}
+	}
 	var metadata adapter.InboundContext
 	metadata.Inbound = b.inbound
 	metadata.InboundType = b.inbType

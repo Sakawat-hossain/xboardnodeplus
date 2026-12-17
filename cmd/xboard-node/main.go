@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"xboardplus.local/node/internal/buildinfo"
 	"xboardplus.local/node/internal/config"
 	"xboardplus.local/node/internal/machine"
 	"xboardplus.local/node/internal/nlog"
@@ -34,6 +36,7 @@ func main() {
 		fmt.Printf("xboardnodeplus %s (built %s)\n", version, buildTime)
 		os.Exit(0)
 	}
+	buildinfo.Set(version, buildTime)
 
 	rootCfg, err := config.LoadRoot(*configPath)
 	if err != nil {
@@ -71,7 +74,13 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"status":"ok"}`))
+			payload, _ := json.Marshal(map[string]interface{}{
+				"status":       "ok",
+				"version":      buildinfo.Version(),
+				"build_time":   buildinfo.BuildTime(),
+				"capabilities": buildinfo.Capabilities(),
+			})
+			_, _ = w.Write(payload)
 		})
 		healthSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		healthPort = port

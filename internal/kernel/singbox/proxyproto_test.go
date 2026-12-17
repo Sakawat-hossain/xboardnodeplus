@@ -272,3 +272,49 @@ func TestSingBoxProxyProtoBridge_TrustedCIDRs(t *testing.T) {
 		t.Fatalf("unexpected echo payload: %q", string(got[2:]))
 	}
 }
+
+func TestSingBoxProxyProtoBridgeRejectsLocalCommand(t *testing.T) {
+	srvConn, cliConn := net.Pipe()
+	defer cliConn.Close()
+
+	ln := &fakeSingleConnListener{conn: srvConn}
+	ppLn := &proxyproto.Listener{
+		Listener: ln,
+		ConnPolicy: func(connPolicy proxyproto.ConnPolicyOptions) (proxyproto.Policy, error) {
+			return proxyproto.REQUIRE, nil
+		},
+	}
+	bridge := &proxyProtoBridge{rawLn: ln, ppLn: ppLn}
+	go func() {
+		defer srvConn.Close()
+		hdr := &proxyproto.Header{Version: 2, Command: proxyproto.LOCAL}
+		_, _ = hdr.WriteTo(cliConn)
+	}()
+
+	c, err := ppLn.Accept()
+	if err != nil {
+		t.Fatalf("ppLn.Accept failed: %v", err)
+	}
+	bridge.handleRawConn(c)
+	// handleRawConn closes conn when Command != PROXY so subsequent Write on cliConn fails or sees EOF.
+	_ = cliConn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 1)
+	if _, rErr := cliConn.Read(buf); rErr == nil {
+		t.Fatal("expected connection with LOCAL PROXY header to be closed")
+	}
+}
+
+type fakeSingleConnListener struct {
+	conn net.Conn
+	used bool
+}
+
+func (f *fakeSingleConnListener) Accept() (net.Conn, error) {
+	if f.used {
+		return nil, io.EOF
+	}
+	f.used = true
+	return f.conn, nil
+}
+func (f *fakeSingleConnListener) Close() error   { return nil }
+func (f *fakeSingleConnListener) Addr() net.Addr { return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 443} }

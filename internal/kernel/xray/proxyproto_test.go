@@ -157,3 +157,52 @@ func TestXrayProxyProtoBridgeEnforcesTrustedCIDR(t *testing.T) {
 		}
 	}
 }
+
+func TestXrayProxyProtoBridgeRejectsLocalCommandHeader(t *testing.T) {
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+
+	forwarded := make(chan struct{}, 1)
+	go func() {
+		c, err := backendLn.Accept()
+		if err == nil {
+			_ = c.Close()
+			forwarded <- struct{}{}
+		}
+	}()
+
+	port, err := reserveLoopbackPort()
+	if err != nil {
+		t.Fatal(err)
+	}
+	trusted := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
+	bridge, err := startXrayProxyProtoBridge("127.0.0.1", port, backendLn.Addr().String(), trusted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bridge.Close()
+
+	c, err := net.DialTimeout("tcp", bridge.listenAddr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	localHdr := &proxyproto.Header{
+		Version: 2,
+		Command: proxyproto.LOCAL,
+	}
+	if _, err := localHdr.WriteTo(c); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write([]byte("should-not-forward"))
+
+	select {
+	case <-forwarded:
+		t.Fatal("PROXY v2 LOCAL command must be rejected and not forwarded to backend")
+	case <-time.After(150 * time.Millisecond):
+	}
+}

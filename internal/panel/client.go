@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,9 +17,14 @@ import (
 	"time"
 
 	"github.com/go-viper/mapstructure/v2"
+	"xboardplus.local/node/internal/buildinfo"
 	"xboardplus.local/node/internal/config"
 	"xboardplus.local/node/internal/nlog"
 )
+
+// ErrReportConflict indicates the panel rejected a traffic report because the same
+// report_id was previously recorded with a different payload.
+var ErrReportConflict = errors.New("traffic report conflict")
 
 var (
 	trafficMapPool = sync.Pool{New: func() interface{} { return make(map[string][2]int64) }}
@@ -116,6 +122,14 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 	cpu float64, mem, swap, disk [2]uint64,
 	metrics map[string]interface{},
 ) error {
+	return c.ReportWithID("", traffic, alive, online, cpu, mem, swap, disk, metrics)
+}
+
+// ReportWithID sends consolidated traffic + alive + status data with an optional durable report_id.
+func (c *Client) ReportWithID(reportID string, traffic map[int][2]int64, alive map[int][]string, online map[int]int,
+	cpu float64, mem, swap, disk [2]uint64,
+	metrics map[string]interface{},
+) error {
 	payload := make(map[string]interface{})
 
 	if len(traffic) > 0 {
@@ -130,6 +144,10 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 			}
 			trafficMapPool.Put(t)
 		}()
+	}
+
+	if reportID != "" {
+		payload["report_id"] = reportID
 	}
 
 	if alive != nil {
@@ -172,7 +190,11 @@ func (c *Client) Report(traffic map[int][2]int64, alive map[int][]string, online
 		payload["metrics"] = metrics
 	}
 
-	return c.postJSON("/api/v2/server/report", payload)
+	var headers map[string]string
+	if reportID != "" {
+		headers = map[string]string{"X-Report-Id": reportID}
+	}
+	return c.postJSONWithHeaders("/api/v2/server/report", payload, headers)
 }
 
 // decodeWeakRaw decodes an interface (from JSON map) into a struct using weak type conversion.
@@ -288,6 +310,11 @@ func (c *Client) GetUsers() ([]User, error) {
 
 // PushTraffic submits per-user traffic data
 func (c *Client) PushTraffic(data map[int][2]int64) error {
+	return c.PushTrafficWithID("", data)
+}
+
+// PushTrafficWithID submits per-user traffic data with an idempotent report_id header.
+func (c *Client) PushTrafficWithID(reportID string, data map[int][2]int64) error {
 	if len(data) == 0 {
 		return nil
 	}
@@ -295,7 +322,11 @@ func (c *Client) PushTraffic(data map[int][2]int64) error {
 	for uid, traffic := range data {
 		payload[strconv.Itoa(uid)] = traffic
 	}
-	return c.postJSON("/api/v1/server/UniProxy/push", payload)
+	var headers map[string]string
+	if reportID != "" {
+		headers = map[string]string{"X-Report-Id": reportID}
+	}
+	return c.postJSONWithHeaders("/api/v1/server/UniProxy/push", payload, headers)
 }
 
 // PushAlive submits online user IPs
@@ -351,10 +382,11 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 // netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
 func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
 	payload := map[string]interface{}{
-		"cpu":  cpu,
-		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
-		"swap": map[string]interface{}{"total": swap[0], "used": swap[1]},
-		"disk": map[string]interface{}{"total": disk[0], "used": disk[1]},
+		"cpu":           cpu,
+		"mem":           map[string]interface{}{"total": mem[0], "used": mem[1]},
+		"swap":          map[string]interface{}{"total": swap[0], "used": swap[1]},
+		"disk":          map[string]interface{}{"total": disk[0], "used": disk[1]},
+		"agent_version": buildinfo.Version(),
 	}
 	if netIn >= 0 && netOut >= 0 {
 		payload["net"] = map[string]interface{}{"in_speed": netIn, "out_speed": netOut}
@@ -398,6 +430,10 @@ func (c *Client) authQuery() url.Values {
 
 // postJSON marshals a map payload (with auth fields injected) and POSTs it.
 func (c *Client) postJSON(path string, payload map[string]interface{}) error {
+	return c.postJSONWithHeaders(path, payload, nil)
+}
+
+func (c *Client) postJSONWithHeaders(path string, payload map[string]interface{}, headers map[string]string) error {
 	c.injectAuth(payload)
 
 	body, err := json.Marshal(payload)
@@ -405,12 +441,16 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	resp, err := c.doRequest("POST", path, body, "")
+	resp, err := c.doRequestContextWithHeaders(context.Background(), "POST", path, body, "", headers)
 	if err != nil {
 		return fmt.Errorf("post %s: %w", path, err)
 	}
 	defer drainAndClose(resp.Body)
 
+	if resp.StatusCode == http.StatusConflict {
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%w: status 409: %s", ErrReportConflict, respBody)
+	}
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
@@ -423,6 +463,10 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 }
 
 func (c *Client) doRequestContext(ctx context.Context, method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
+	return c.doRequestContextWithHeaders(ctx, method, path, body, ifNoneMatch, nil)
+}
+
+func (c *Client) doRequestContextWithHeaders(ctx context.Context, method, path string, body []byte, ifNoneMatch string, extraHeaders map[string]string) (*http.Response, error) {
 	fullURL := c.baseURL + path
 
 	var bodyReader io.Reader
@@ -445,6 +489,13 @@ func (c *Client) doRequestContext(ctx context.Context, method, path string, body
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-XboardPlus-Device-Leases", "1")
+	req.Header.Set("X-XboardPlus-Agent-Version", buildinfo.Version())
+	req.Header.Set("X-XboardPlus-Capabilities", strings.Join(buildinfo.Capabilities(), ","))
+	for k, v := range extraHeaders {
+		if k != "" && v != "" {
+			req.Header.Set(k, v)
+		}
+	}
 	if ifNoneMatch != "" {
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
