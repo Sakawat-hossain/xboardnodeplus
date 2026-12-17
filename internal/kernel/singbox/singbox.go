@@ -293,6 +293,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	// Configuration hash check for inbound reconstruction
 	tlsChanged := !bytes.Equal(s.tls.CertPEM, tls.CertPEM) || !bytes.Equal(s.tls.KeyPEM, tls.KeyPEM)
 	configChanged := tlsChanged || s.nodeConfig == nil || kernel.ComputeHash(nodeConfig, users) != kernel.ComputeHash(s.nodeConfig, s.users)
+	usersChanged := !userSlicesEqual(s.users, users)
 
 	// If disabling PROXY protocol bridge while keeping the same port, release the
 	// external bridge listener before im.Create attempts to bind ServerPort directly.
@@ -305,6 +306,9 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	for _, inb := range opts.Inbounds {
 		tag := inb.Tag
 		if !configChanged {
+			if !usersChanged {
+				continue
+			}
 			if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
 				var err error
 				switch v := existing.(type) {
@@ -400,6 +404,18 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	s.nodeConfig = nodeConfig
 	s.tls = tls
 	return nil
+}
+
+func userSlicesEqual(a, b []model.UserSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // registerTracker wires the ConnTracker to the current Router exactly once.

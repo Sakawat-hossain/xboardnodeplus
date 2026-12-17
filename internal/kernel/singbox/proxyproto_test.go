@@ -174,10 +174,11 @@ func TestSingBoxProxyProtoBridge_VLESSAndDeviceLimit(t *testing.T) {
 	}
 
 	// 4. Reload keeps bridge healthy and Stop releases the listening port.
+	_ = c1.Close()
+	_ = c2.Close()
 	if err := sb.Reload(nc, users, kernel.TLSCert{}); err != nil {
 		t.Fatalf("SingBox.Reload failed: %v", err)
 	}
-	c1.Close()
 	sb.Stop()
 
 	ln, err := net.Listen("tcp", addr)
